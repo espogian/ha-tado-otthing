@@ -41,13 +41,14 @@ def test_ch_start_delay_hysteresis_and_stop_delay(live_engine: HeatingEngine) ->
     snap0 = live_engine.evaluate(t0, make_gateway_obs(ch_hvac_mode="off"), obs)
     assert snap0.requested_watts == 2200.0
     assert snap0.ch_enabled is False
-    assert snap0.ch_status == ChStatus.WAITING
+    assert snap0.ch_status == ChStatus.STARTING
 
-    # At +119s -> still waiting
+    # At +119s -> still starting countdown
     snap119 = live_engine.evaluate(
         t0 + timedelta(seconds=119), make_gateway_obs(ch_hvac_mode="off"), obs
     )
     assert snap119.ch_enabled is False
+    assert snap119.ch_status == ChStatus.STARTING
 
     # At +120s -> CH enabled ("auto")
     snap120 = live_engine.evaluate(

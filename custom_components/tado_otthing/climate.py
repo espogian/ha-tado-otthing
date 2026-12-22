@@ -67,10 +67,12 @@ class CentralHeatingClimate(TadoOTthingControllerEntity, ClimateEntity):
         snap = self.coordinator.last_snapshot
         if snap is None:
             return None
-        if not snap.heating_enabled or snap.general_mode == ScheduleMode.OFF:
+        if not snap.heating_enabled:
             return HVACAction.OFF
         if snap.ch_enabled:
             return HVACAction.HEATING
+        if snap.general_mode == ScheduleMode.OFF:
+            return HVACAction.OFF
         return HVACAction.IDLE
 
     @property

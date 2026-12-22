@@ -958,7 +958,7 @@ class HeatingEngine:
                 )
             remaining = max(0, int(self.tuning.ch_on_delay_s - elapsed))
             return (
-                ChStatus.WAITING,
+                ChStatus.STARTING,
                 f"Starting in {remaining}s ({requested_watts:.0f} W > {self.params.w_on:.0f} W)",
             )
 

@@ -19,6 +19,7 @@ class ChStatus(StrEnum):
     """High-level status of the central heating demand gate."""
 
     HEATING = "heating"
+    STARTING = "starting"
     WAITING = "waiting"
     IDLE = "idle"
     FAULT = "fault"
