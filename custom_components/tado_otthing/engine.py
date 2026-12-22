@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from .const import (
@@ -82,6 +82,9 @@ class HeatingEngine:
         self.last_sent_trv: dict[str, float | None] = {room_id: None for room_id in self.rooms}
         self.last_sent_trv_mode: dict[str, str | None] = {room_id: None for room_id in self.rooms}
         self.trv_turned_off_by_ha: dict[str, bool] = {room_id: False for room_id in self.rooms}
+        self._pending_trv_heat_until: dict[str, datetime | None] = {
+            room_id: None for room_id in self.rooms
+        }
         self._last_room_target: dict[str, tuple[ScheduleMode, float | None] | None] = {
             room_id: None for room_id in self.rooms
         }
@@ -430,24 +433,16 @@ class HeatingEngine:
         candidates.append(sched.next_transition)
 
         if self.on_pending_since is not None:
-            from datetime import timedelta
-
             candidates.append(self.on_pending_since + timedelta(seconds=self.tuning.ch_on_delay_s))
         if self.off_pending_since is not None:
-            from datetime import timedelta
-
             candidates.append(
                 self.off_pending_since + timedelta(seconds=self.tuning.ch_off_delay_s)
             )
         if self.waiting_since is not None and not self.waiting_alert_active:
-            from datetime import timedelta
-
             candidates.append(
                 self.waiting_since + timedelta(minutes=self.params.waiting_alert_minutes)
             )
         if self._has_pending_startup_alert and self.started_at is not None:
-            from datetime import timedelta
-
             candidates.append(self.started_at + timedelta(seconds=self.tuning.startup_grace_s))
 
         future = [ts for ts in candidates if ts > now]
@@ -508,11 +503,23 @@ class HeatingEngine:
             target_changed = self._last_room_target.get(room_id) != target_key
             self._last_room_target[room_id] = target_key
 
+            if obs.trv_hvac_mode == "heat":
+                self._pending_trv_heat_until[room_id] = None
+            pending_until = self._pending_trv_heat_until.get(room_id)
+            in_heat_echo_grace = pending_until is not None and now < pending_until
+
             trv_off_by_user = (
-                obs.trv_available
+                not self.simulation_mode
+                and obs.trv_available
                 and obs.trv_hvac_mode == "off"
                 and not self.trv_turned_off_by_ha.get(room_id, False)
+                and not in_heat_echo_grace
                 and room_id not in reenable_set
+            )
+            effective_trv_mode = (
+                self.last_sent_trv_mode.get(room_id) or obs.trv_hvac_mode
+                if self.simulation_mode
+                else obs.trv_hvac_mode
             )
 
             # Determine reference temperature and sensor fallback state.
@@ -558,7 +565,7 @@ class HeatingEngine:
                 and (comp_due or target_changed or room_id in reenable_set)
             ):
                 if eff_mode == ScheduleMode.OFF:
-                    if obs.trv_hvac_mode != "off":
+                    if effective_trv_mode != "off":
                         raw_write_actions.append(
                             SetTrvState(
                                 room_id=room_id,
@@ -569,9 +576,10 @@ class HeatingEngine:
                         )
                         self.last_sent_trv_mode[room_id] = "off"
                         self.trv_turned_off_by_ha[room_id] = True
+                        self._pending_trv_heat_until[room_id] = None
                 elif not trv_off_by_user and comp_setpoint is not None:
                     prev_sent = self.last_sent_trv.get(room_id)
-                    needs_mode_on = obs.trv_hvac_mode == "off"
+                    needs_mode_on = effective_trv_mode == "off"
                     needs_temp = (
                         prev_sent is None
                         or abs(comp_setpoint - prev_sent) >= self.tuning.write_deadband
@@ -588,6 +596,9 @@ class HeatingEngine:
                         self.last_sent_trv[room_id] = comp_setpoint
                         self.last_sent_trv_mode[room_id] = "heat"
                         self.trv_turned_off_by_ha[room_id] = False
+                        self._pending_trv_heat_until[room_id] = now + timedelta(
+                            seconds=self.tuning.write_echo_grace_s
+                        )
 
             # Evaluate room heat demand hysteresis.
             demand = self._update_room_demand(
@@ -709,6 +720,7 @@ class HeatingEngine:
             self.last_sent_trv[room_id] = None
             self.last_sent_trv_mode[room_id] = None
             self._last_room_target[room_id] = None
+            self._pending_trv_heat_until[room_id] = None
         self.last_sent_central_temp = None
         self.last_sent_central_mode = None
         self.last_compensation_at = None

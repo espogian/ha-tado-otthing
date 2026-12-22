@@ -1,6 +1,6 @@
 [project]
 name = "ha-tado-otthing"
-version = "0.1.1"
+version = "0.1.2"
 description = "Local-only Home Assistant custom integration for centralized heating control with tado° X (Matter) TRVs, external room sensors, and an OTthing OpenTherm gateway."
 readme = "README.md"
 license = { text = "MIT" }

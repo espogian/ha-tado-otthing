@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from custom_components.tado_otthing.engine import HeatingEngine
 from custom_components.tado_otthing.models import (
+    ChStatus,
     ScheduleEntry,
     ScheduleMode,
     SetTrvState,
@@ -172,3 +173,81 @@ def test_persistence_restores_future_override_and_discards_expired(
     restored_expired.restore_state(exported, datetime(2026, 12, 22, 20, 0, tzinfo=ROME))
     assert restored_expired.general_override is None
     assert restored_expired.room_overrides == {}
+
+
+def test_simulation_mode_room_override_persists_when_physical_trv_stays_off(
+    live_engine: HeatingEngine,
+) -> None:
+    live_engine.simulation_mode = True
+    t0 = datetime(2026, 12, 22, 21, 58, tzinfo=ROME)  # Night OFF slot
+    room_obs = {
+        rid: make_room_obs(t0, room_temp=19.6, trv_temp=19.5, trv_mode="off")
+        for rid in live_engine.rooms
+    }
+
+    live_engine.set_room_override("room_b", ScheduleMode.HEAT, 20.0, t0)
+    snap0 = live_engine.evaluate(
+        t0,
+        make_gateway_obs(),
+        room_obs,
+        force_compensation=True,
+        reenable_off_trv_rooms={"room_b"},
+    )
+    assert snap0.rooms["room_b"].trv_off_by_user is False
+    assert snap0.rooms["room_b"].heat_demand is True
+    assert snap0.ch_status == ChStatus.WAITING
+    assert snap0.actions == []
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_b" and a.hvac_mode == "heat"
+        for a in snap0.simulated_actions
+    )
+
+    # 40s later, routine evaluation without reenable set while physical TRV stays OFF
+    t1 = t0 + timedelta(seconds=40)
+    snap1 = live_engine.evaluate(t1, make_gateway_obs(), room_obs)
+    assert snap1.rooms["room_b"].trv_off_by_user is False
+    assert snap1.rooms["room_b"].heat_demand is True
+    assert snap1.ch_status == ChStatus.WAITING
+    assert snap1.actions == []
+
+
+def test_live_mode_trv_heat_echo_grace_prevents_false_user_off(
+    live_engine: HeatingEngine,
+) -> None:
+    t0 = datetime(2026, 12, 22, 21, 58, tzinfo=ROME)  # Night OFF slot
+    obs_off = {
+        rid: make_room_obs(t0, room_temp=19.0, trv_temp=19.0, trv_mode="off")
+        for rid in live_engine.rooms
+    }
+
+    live_engine.set_room_override("room_b", ScheduleMode.HEAT, 20.0, t0)
+    snap0 = live_engine.evaluate(
+        t0,
+        make_gateway_obs(),
+        obs_off,
+        force_compensation=True,
+        reenable_off_trv_rooms={"room_b"},
+    )
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_b" and a.hvac_mode == "heat"
+        for a in snap0.actions
+    )
+
+    # 2s later, Matter has not echoed "heat" yet (inside write_echo_grace_s=10s)
+    snap_echo = live_engine.evaluate(t0 + timedelta(seconds=2), make_gateway_obs(), obs_off)
+    assert snap_echo.rooms["room_b"].trv_off_by_user is False
+    assert snap_echo.rooms["room_b"].heat_demand is True
+
+    # Matter echoes "heat" -> pending grace cleared
+    obs_heat = {
+        **obs_off,
+        "room_b": make_room_obs(
+            t0 + timedelta(seconds=3), room_temp=19.0, trv_temp=19.0, trv_mode="heat"
+        ),
+    }
+    live_engine.evaluate(t0 + timedelta(seconds=3), make_gateway_obs(), obs_heat)
+
+    # User later manually turns TRV back to "off" -> accurately flagged as user-off
+    snap_user_off = live_engine.evaluate(t0 + timedelta(seconds=30), make_gateway_obs(), obs_off)
+    assert snap_user_off.rooms["room_b"].trv_off_by_user is True
+    assert snap_user_off.rooms["room_b"].heat_demand is False
