@@ -15,6 +15,13 @@ def test_json_manifests_and_translations() -> None:
     assert manifest["domain"] == "tado_otthing"
     assert manifest["config_flow"] is True
     assert manifest["iot_class"] == "local_push"
+    keys = list(manifest.keys())
+    assert keys[:2] == ["domain", "name"]
+    assert keys[2:] == sorted(keys[2:])
+
+    icon_path = INTEGRATION_DIR / "brand" / "icon.png"
+    assert icon_path.is_file()
+    assert icon_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
     hacs = json.loads((ROOT / "hacs.json").read_text(encoding="utf-8"))
     assert "name" in hacs
