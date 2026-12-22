@@ -1,0 +1,146 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Configure gateway and thermostat",
+        "description": "Select the OTthing central heating entity, optional bypass and diagnostic entities, and an optional central thermostat.",
+        "data": {
+          "name": "Controller name",
+          "ch_climate_entity_id": "OTthing central heating climate entity",
+          "bypass_switch_entity_id": "OTthing bypass switch (optional)",
+          "auto_manage_bypass": "Automatically manage bypass when toggling HA control",
+          "fault_binary_sensor_entity_id": "OTthing fault binary sensor (optional)",
+          "flame_binary_sensor_entity_id": "OTthing flame binary sensor (optional)",
+          "central_thermostat_entity_id": "Central thermostat climate entity (optional)",
+          "schedule_preset": "Initial schedule preset"
+        }
+      },
+      "add_room": {
+        "title": "Add a room",
+        "description": "Configure a room TRV, optional external temperature sensor, and nominal radiator wattage. Rooms added so far: {room_count}.",
+        "data": {
+          "name": "Room name",
+          "trv_entity_id": "TRV climate entity",
+          "sensor_entity_id": "External temperature sensor (optional)",
+          "nominal_watts": "Nominal radiator power (W)",
+          "add_another": "Add another room"
+        }
+      }
+    },
+    "error": {
+      "invalid_watts": "Nominal power must be greater than zero.",
+      "duplicate_room": "A room with this name has already been added.",
+      "duplicate_trv": "This TRV entity is already assigned to another room."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tado OTthing Controller Options",
+        "menu_options": {
+          "gateway": "Gateway & central thermostat",
+          "add_room": "Add room",
+          "edit_room": "Edit room",
+          "remove_room": "Remove room",
+          "schedule_menu": "Manage global schedule",
+          "tuning": "Advanced tuning"
+        }
+      },
+      "gateway": {
+        "title": "Gateway & central thermostat",
+        "data": {
+          "ch_climate_entity_id": "OTthing central heating climate entity",
+          "bypass_switch_entity_id": "OTthing bypass switch (optional)",
+          "auto_manage_bypass": "Automatically manage bypass when toggling HA control",
+          "fault_binary_sensor_entity_id": "OTthing fault binary sensor (optional)",
+          "flame_binary_sensor_entity_id": "OTthing flame binary sensor (optional)",
+          "central_thermostat_entity_id": "Central thermostat climate entity (optional)"
+        }
+      },
+      "add_room": {
+        "title": "Add room",
+        "data": {
+          "name": "Room name",
+          "trv_entity_id": "TRV climate entity",
+          "sensor_entity_id": "External temperature sensor (optional)",
+          "nominal_watts": "Nominal radiator power (W)"
+        }
+      },
+      "edit_room": {
+        "title": "Select room to edit",
+        "data": {
+          "room_id": "Room"
+        }
+      },
+      "edit_room_detail": {
+        "title": "Edit room",
+        "data": {
+          "name": "Room name",
+          "trv_entity_id": "TRV climate entity",
+          "sensor_entity_id": "External temperature sensor (optional)",
+          "nominal_watts": "Nominal radiator power (W)"
+        }
+      },
+      "remove_room": {
+        "title": "Remove room",
+        "data": {
+          "room_id": "Room"
+        }
+      },
+      "schedule_menu": {
+        "title": "Global weekly schedule",
+        "menu_options": {
+          "add_schedule_entry": "Add schedule block",
+          "remove_schedule_entry": "Remove schedule block",
+          "apply_schedule_preset": "Apply schedule preset"
+        }
+      },
+      "add_schedule_entry": {
+        "title": "Add schedule block",
+        "data": {
+          "label": "Label (optional)",
+          "days": "Days",
+          "start_time": "Start time",
+          "mode": "Mode",
+          "target_temp": "Target temperature (used in Heat mode)"
+        }
+      },
+      "remove_schedule_entry": {
+        "title": "Remove schedule block",
+        "data": {
+          "entry_id": "Schedule block"
+        }
+      },
+      "apply_schedule_preset": {
+        "title": "Apply schedule preset",
+        "data": {
+          "schedule_preset": "Preset"
+        }
+      },
+      "tuning": {
+        "title": "Advanced tuning",
+        "data": {
+          "compensation_interval_s": "Compensation interval (s)",
+          "knob_debounce_s": "Knob debounce delay (s)",
+          "ch_on_delay_s": "CH start delay (s)",
+          "ch_off_delay_s": "CH stop delay (s)",
+          "sensor_stale_timeout_s": "Sensor stale timeout (s)",
+          "ch_enable_hvac_mode": "OTthing HVAC mode when CH is enabled"
+        }
+      }
+    },
+    "error": {
+      "invalid_watts": "Nominal power must be greater than zero.",
+      "duplicate_room": "A room with this name already exists.",
+      "duplicate_trv": "This TRV entity is already assigned to another room.",
+      "invalid_schedule": "Invalid schedule block or duplicate day/time transition."
+    },
+    "abort": {
+      "room_not_found": "The selected room could not be found.",
+      "cannot_remove_last_room": "At least one room must remain configured.",
+      "cannot_remove_last_entry": "At least one schedule block must remain configured.",
+      "schedule_updated": "Global schedule updated.",
+      "not_loaded": "Integration is not currently loaded."
+    }
+  }
+}

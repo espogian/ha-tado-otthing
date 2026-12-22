@@ -1,0 +1,47 @@
+# Architecture & Development Guide
+
+## Module Layout
+
+```text
+custom_components/tado_otthing/
+├── __init__.py         # Entry setup/unload & domain services
+├── binary_sensor.py    # CH consent, waiting alert, room demand & fallback
+├── button.py           # Global and per-room Resume Schedule buttons
+├── climate.py          # Central controller climate + per-room virtual climates
+├── config_flow.py      # ConfigFlow & OptionsFlow (gateway, rooms, schedule, tuning)
+├── const.py            # Shared domain constants and defaults (no HA imports)
+├── coordinator.py      # State listeners, debounce timers, Store, safe action dispatcher
+├── engine.py           # Pure-Python HeatingEngine (no HA imports)
+├── entity.py           # DeviceInfo base classes (Controller + room sub-devices)
+├── manifest.json       # Home Assistant integration manifest
+├── models.py           # Pure-Python dataclasses & enums (no HA imports)
+├── number.py           # Watt thresholds, alert delay, per-room comfort offsets
+├── schedule.py         # Pure-Python DST-safe weekly schedule evaluator (no HA imports)
+├── sensor.py           # Requested watts, CH status/reason, active slot, diagnostics
+├── services.yaml       # Service schemas (resume_schedule, set_schedule)
+├── store.py            # Versioned HA Store persistence wrapper
+├── strings.json        # English UI strings
+├── switch.py           # HA control & Simulation mode switches
+└── translations/
+    └── en.json         # English translation file (kept identical to strings.json)
+```
+
+## Pure-Python Core vs Thin HA Wrapper
+
+- **`models.py`, `schedule.py`, `engine.py`, `const.py`** contain zero `homeassistant` imports. All timestamps are injected explicitly (`now: datetime`, timezone-aware) and all device commands are returned as declarative action dataclasses (`SetTrvState`, `SetCentralThermostatState`, `SetChMode`, `SetBypass`, `ShowNotification`, `DismissNotification`, `EmitEvent`).
+- **`coordinator.py`** subscribes to state changes, applies per-device debounce (`knob_debounce_s`) and echo suppression (`write_echo_grace_s`), schedules exact `async_call_later` deadlines for schedule transitions and `t_on`/`t_off`/waiting timers, detects stale sensors via `state.last_reported`, persists state via `Store`, and enforces the Safety Gate before calling any Home Assistant service.
+
+## Device Hierarchy
+
+- **Controller Device:** Central `climate`, `HA control` and `Simulation mode` switches, watt threshold and alert delay numbers, global `Resume schedule` button, power/status/schedule/target/waiting sensors, CH consent and waiting alert binary sensors.
+- **Room Sub-Devices (`via_device`):** One sub-device per configured room so each can be assigned to its own Home Assistant Area. Exposes a virtual `climate` entity (showing real room temperature and logical target), comfort offset number, room `Resume schedule` button, heat demand binary sensor, and diagnostic compensation bias / sensor fallback entities.
+
+## Local Development & Testing
+
+```bash
+uv venv .venv --python 3.12
+uv sync
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -v
+```

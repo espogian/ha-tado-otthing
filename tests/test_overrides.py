@@ -1,0 +1,174 @@
+"""Unit tests for overrides, central thermostat sync, relative delta TRV knobs, and persistence."""
+
+from __future__ import annotations
+
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
+
+from custom_components.tado_otthing.engine import HeatingEngine
+from custom_components.tado_otthing.models import (
+    ScheduleEntry,
+    ScheduleMode,
+    SetTrvState,
+)
+from tests.conftest import make_gateway_obs, make_room_obs
+
+ROME = ZoneInfo("Europe/Rome")
+
+
+def test_general_override_and_room_priority(live_engine: HeatingEngine) -> None:
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    room_obs = {rid: make_room_obs(now) for rid in live_engine.rooms}
+
+    # Set a room override on room_b
+    live_engine.set_room_override("room_b", ScheduleMode.HEAT, 21.5, now)
+    # Subsequent general override must NOT overwrite room_b override
+    live_engine.set_general_override(ScheduleMode.HEAT, 18.0, now)
+
+    snap = live_engine.evaluate(now, make_gateway_obs(), room_obs)
+    assert snap.general_override_active is True
+    assert snap.general_target == 18.0
+    assert snap.rooms["room_a"].target_temp == 18.0
+    assert snap.rooms["room_b"].target_temp == 21.5
+    assert snap.rooms["room_b"].override_active is True
+
+
+def test_central_thermostat_temp_and_physical_off_override(live_engine: HeatingEngine) -> None:
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    room_obs = {rid: make_room_obs(now) for rid in live_engine.rooms}
+
+    # Initial sync sets last_sent_central_temp = 19.0, mode = "heat"
+    live_engine.evaluate(now, make_gateway_obs(central_target_temp=19.0), room_obs)
+    assert live_engine.last_sent_central_temp == 19.0
+
+    # Same value should NOT create an override (anti-loop)
+    changed = live_engine.handle_central_thermostat_change(
+        make_gateway_obs(central_hvac_mode="heat", central_target_temp=19.0), now
+    )
+    assert changed is False
+    assert live_engine.general_override is None
+
+    # User raises central thermostat to 20.5 -> creates general HEAT override
+    changed = live_engine.handle_central_thermostat_change(
+        make_gateway_obs(central_hvac_mode="heat", central_target_temp=20.5), now
+    )
+    assert changed is True
+    assert live_engine.general_override is not None
+    assert live_engine.general_override.mode == ScheduleMode.HEAT
+    assert live_engine.general_override.target_temp == 20.5
+
+    # User turns central thermostat physically OFF -> temporary OFF override until next transition
+    changed_off = live_engine.handle_central_thermostat_change(
+        make_gateway_obs(central_hvac_mode="off", central_target_temp=20.5), now
+    )
+    assert changed_off is True
+    assert live_engine.general_override.mode == ScheduleMode.OFF
+    assert live_engine.general_override.expires_at == datetime(2026, 12, 22, 19, 30, tzinfo=ROME)
+
+    # At next transition (19:30), override expires cleanly
+    next_slot = datetime(2026, 12, 22, 19, 30, tzinfo=ROME)
+    snap = live_engine.evaluate(next_slot, make_gateway_obs(central_hvac_mode="off"), room_obs)
+    assert snap.general_override_active is False
+
+
+def test_trv_relative_delta_no_bounce(live_engine: HeatingEngine) -> None:
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    # Radiator is warm: TRV reads 22.0 while room sensor reads 19.0 -> bias +3.0, C_i = 22.0
+    room_obs = {rid: make_room_obs(now, room_temp=19.0, trv_temp=22.0) for rid in live_engine.rooms}
+    live_engine.evaluate(now, make_gateway_obs(), room_obs, force_compensation=True)
+    assert live_engine.last_sent_trv["room_a"] == 22.0
+
+    # Small drift below 0.4 threshold is ignored
+    ignored = live_engine.handle_trv_knob_change(
+        "room_a",
+        make_room_obs(now, room_temp=19.0, trv_temp=22.0, trv_target=22.3),
+        now,
+    )
+    assert ignored is False
+
+    # User turns knob from 22.0 to 23.5 (+1.5 relative delta)
+    changed = live_engine.handle_trv_knob_change(
+        "room_a",
+        make_room_obs(now, room_temp=19.0, trv_temp=22.0, trv_target=23.5),
+        now,
+    )
+    assert changed is True
+    # Logical target moves from 19.0 to 20.5, and last_sent_trv becomes 23.5
+    assert live_engine.room_overrides["room_a"].target_temp == 20.5
+    assert live_engine.last_sent_trv["room_a"] == 23.5
+
+    # Next evaluation does NOT rewrite the TRV back (no bounce)
+    snap = live_engine.evaluate(
+        now,
+        make_gateway_obs(),
+        {**room_obs, "room_a": make_room_obs(now, room_temp=19.0, trv_temp=22.0, trv_target=23.5)},
+    )
+    trv_writes_a = [a for a in snap.actions if isinstance(a, SetTrvState) and a.room_id == "room_a"]
+    assert trv_writes_a == []
+
+
+def test_user_turned_off_trv_is_respected_until_resume(live_engine: HeatingEngine) -> None:
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    room_obs = {
+        rid: make_room_obs(
+            now, room_temp=17.0, trv_temp=17.0, trv_mode="off" if rid == "room_a" else "heat"
+        )
+        for rid in live_engine.rooms
+    }
+    snap = live_engine.evaluate(now, make_gateway_obs(), room_obs, force_compensation=True)
+    assert snap.rooms["room_a"].trv_off_by_user is True
+    assert snap.rooms["room_a"].heat_demand is False
+    # HA must NOT force room_a back to heat
+    assert not any(isinstance(a, SetTrvState) and a.room_id == "room_a" for a in snap.actions)
+
+    # Pressing Resume Schedule re-enables room_a
+    reenable = live_engine.resume_schedule(now)
+    snap_after = live_engine.evaluate(
+        now, make_gateway_obs(), room_obs, force_compensation=True, reenable_off_trv_rooms=reenable
+    )
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.hvac_mode == "heat"
+        for a in snap_after.actions
+    )
+
+
+def test_override_expires_even_when_adjacent_slots_share_temp(live_engine: HeatingEngine) -> None:
+    live_engine.params.schedule = [
+        ScheduleEntry("s1", (0, 1, 2, 3, 4, 5, 6), time(6, 0), ScheduleMode.HEAT, 19.0, "Slot 1"),
+        ScheduleEntry("s2", (0, 1, 2, 3, 4, 5, 6), time(12, 0), ScheduleMode.HEAT, 19.0, "Slot 2"),
+    ]
+    before = datetime(2026, 12, 22, 11, 0, tzinfo=ROME)
+    room_obs = {rid: make_room_obs(before) for rid in live_engine.rooms}
+    live_engine.evaluate(before, make_gateway_obs(), room_obs)
+    live_engine.set_general_override(ScheduleMode.HEAT, 21.0, before)
+
+    after = datetime(2026, 12, 22, 12, 0, tzinfo=ROME)
+    snap = live_engine.evaluate(after, make_gateway_obs(), room_obs)
+    assert snap.general_override_active is False
+    assert snap.general_target == 19.0
+
+
+def test_persistence_restores_future_override_and_discards_expired(
+    live_engine: HeatingEngine,
+) -> None:
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=ROME)
+    live_engine.set_general_override(ScheduleMode.HEAT, 21.0, now)
+    live_engine.set_room_override("room_b", ScheduleMode.HEAT, 22.0, now)
+    exported = live_engine.export_state()
+
+    # Restore before 19:30 -> overrides kept
+    restored_ok = HeatingEngine(
+        live_engine.gateway, list(live_engine.rooms.values()), live_engine.params
+    )
+    restored_ok.restore_state(exported, datetime(2026, 12, 22, 18, 0, tzinfo=ROME))
+    assert restored_ok.general_override is not None
+    assert restored_ok.general_override.target_temp == 21.0
+    assert "room_b" in restored_ok.room_overrides
+
+    # Restore after 19:30 -> overrides discarded
+    restored_expired = HeatingEngine(
+        live_engine.gateway, list(live_engine.rooms.values()), live_engine.params
+    )
+    restored_expired.restore_state(exported, datetime(2026, 12, 22, 20, 0, tzinfo=ROME))
+    assert restored_expired.general_override is None
+    assert restored_expired.room_overrides == {}

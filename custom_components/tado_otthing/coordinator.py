@@ -1,0 +1,720 @@
+"""Coordinator bridging Home Assistant events and the pure-Python HeatingEngine."""
+
+from __future__ import annotations
+
+import logging
+from collections import deque
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CONF_AUTO_MANAGE_BYPASS,
+    CONF_BYPASS_SWITCH,
+    CONF_CENTRAL_THERMOSTAT,
+    CONF_CH_CLIMATE,
+    CONF_FAULT_SENSOR,
+    CONF_FLAME_SENSOR,
+    CONF_INITIAL_SCHEDULE,
+    CONF_NAME,
+    CONF_NOMINAL_WATTS,
+    CONF_ROOM_ID,
+    CONF_ROOM_NAME,
+    CONF_ROOMS,
+    CONF_SCHEDULE_PRESET,
+    CONF_SENSOR_ENTITY,
+    CONF_TRV_ENTITY,
+    CONF_TUNING,
+    DEFAULT_BIAS_MAX,
+    DEFAULT_BIAS_MIN,
+    DEFAULT_CH_ENABLE_HVAC_MODE,
+    DEFAULT_CH_OFF_DELAY_S,
+    DEFAULT_CH_ON_DELAY_S,
+    DEFAULT_COMPENSATION_INTERVAL_S,
+    DEFAULT_DEMAND_OFF_DELTA,
+    DEFAULT_DEMAND_ON_DELTA,
+    DEFAULT_KNOB_DEBOUNCE_S,
+    DEFAULT_KNOB_DELTA_THRESHOLD,
+    DEFAULT_NAME,
+    DEFAULT_SENSOR_STALE_TIMEOUT_S,
+    DEFAULT_TARGET_MAX,
+    DEFAULT_TARGET_MIN,
+    DEFAULT_TRV_MAX,
+    DEFAULT_TRV_MIN,
+    DEFAULT_W_OFF,
+    DEFAULT_W_ON,
+    DEFAULT_WAITING_ALERT_MINUTES,
+    DEFAULT_WRITE_DEADBAND,
+    DEFAULT_WRITE_ECHO_GRACE_S,
+    PRESET_WEEKDAY_WEEKEND,
+)
+from .engine import HeatingEngine
+from .models import (
+    DismissNotification,
+    EmitEvent,
+    EngineAction,
+    EngineSnapshot,
+    GatewayConfig,
+    GatewayObservation,
+    RoomConfig,
+    RoomObservation,
+    RuntimeParams,
+    ScheduleEntry,
+    ScheduleMode,
+    SetBypass,
+    SetCentralThermostatState,
+    SetChMode,
+    SetTrvState,
+    ShowNotification,
+    TuningConfig,
+)
+from .schedule import default_two_slot_schedule, validate_schedule, weekday_weekend_preset
+from .store import TadoOTthingStore
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _parse_float(value: Any) -> float | None:
+    if value is None or value in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_available(state: State | None) -> bool:
+    return state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+
+
+def build_gateway_config(config: dict[str, Any]) -> GatewayConfig:
+    """Build GatewayConfig from merged config entry data and options."""
+    return GatewayConfig(
+        ch_climate_entity_id=str(config[CONF_CH_CLIMATE]),
+        bypass_switch_entity_id=config.get(CONF_BYPASS_SWITCH) or None,
+        fault_binary_sensor_entity_id=config.get(CONF_FAULT_SENSOR) or None,
+        flame_binary_sensor_entity_id=config.get(CONF_FLAME_SENSOR) or None,
+        central_thermostat_entity_id=config.get(CONF_CENTRAL_THERMOSTAT) or None,
+        auto_manage_bypass=bool(config.get(CONF_AUTO_MANAGE_BYPASS, True)),
+    )
+
+
+def build_room_configs(config: dict[str, Any]) -> list[RoomConfig]:
+    """Build RoomConfig list from merged config entry data and options."""
+    rooms: list[RoomConfig] = []
+    for raw in config.get(CONF_ROOMS, []):
+        rooms.append(
+            RoomConfig(
+                room_id=str(raw[CONF_ROOM_ID]),
+                name=str(raw[CONF_ROOM_NAME]),
+                trv_entity_id=str(raw[CONF_TRV_ENTITY]),
+                sensor_entity_id=raw.get(CONF_SENSOR_ENTITY) or None,
+                nominal_watts=float(raw[CONF_NOMINAL_WATTS]),
+            )
+        )
+    return rooms
+
+
+def build_tuning_config(config: dict[str, Any]) -> TuningConfig:
+    """Build TuningConfig from merged config entry data and options."""
+    raw = config.get(CONF_TUNING, {})
+    return TuningConfig(
+        compensation_interval_s=int(
+            raw.get("compensation_interval_s", DEFAULT_COMPENSATION_INTERVAL_S)
+        ),
+        knob_debounce_s=int(raw.get("knob_debounce_s", DEFAULT_KNOB_DEBOUNCE_S)),
+        write_echo_grace_s=int(raw.get("write_echo_grace_s", DEFAULT_WRITE_ECHO_GRACE_S)),
+        knob_delta_threshold=float(raw.get("knob_delta_threshold", DEFAULT_KNOB_DELTA_THRESHOLD)),
+        write_deadband=float(raw.get("write_deadband", DEFAULT_WRITE_DEADBAND)),
+        bias_min=float(raw.get("bias_min", DEFAULT_BIAS_MIN)),
+        bias_max=float(raw.get("bias_max", DEFAULT_BIAS_MAX)),
+        target_min=float(raw.get("target_min", DEFAULT_TARGET_MIN)),
+        target_max=float(raw.get("target_max", DEFAULT_TARGET_MAX)),
+        trv_min=float(raw.get("trv_min", DEFAULT_TRV_MIN)),
+        trv_max=float(raw.get("trv_max", DEFAULT_TRV_MAX)),
+        demand_on_delta=float(raw.get("demand_on_delta", DEFAULT_DEMAND_ON_DELTA)),
+        demand_off_delta=float(raw.get("demand_off_delta", DEFAULT_DEMAND_OFF_DELTA)),
+        ch_on_delay_s=int(raw.get("ch_on_delay_s", DEFAULT_CH_ON_DELAY_S)),
+        ch_off_delay_s=int(raw.get("ch_off_delay_s", DEFAULT_CH_OFF_DELAY_S)),
+        sensor_stale_timeout_s=int(
+            raw.get("sensor_stale_timeout_s", DEFAULT_SENSOR_STALE_TIMEOUT_S)
+        ),
+        ch_enable_hvac_mode=str(raw.get("ch_enable_hvac_mode", DEFAULT_CH_ENABLE_HVAC_MODE)),
+    )
+
+
+def build_initial_schedule(config: dict[str, Any]) -> list[ScheduleEntry]:
+    """Build initial schedule from explicit entries or selected preset."""
+    raw_schedule = config.get(CONF_INITIAL_SCHEDULE)
+    if isinstance(raw_schedule, list) and raw_schedule:
+        return [ScheduleEntry.from_dict(item) for item in raw_schedule]
+    preset = config.get(CONF_SCHEDULE_PRESET)
+    if preset == PRESET_WEEKDAY_WEEKEND:
+        return weekday_weekend_preset()
+    return default_two_slot_schedule()
+
+
+class TadoOTthingCoordinator:
+    """Orchestrates state listeners, timers, persistence, and safe action execution."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.entry_id = entry.entry_id
+
+        merged: dict[str, Any] = {**entry.data, **entry.options}
+        self.controller_name = str(merged.get(CONF_NAME, DEFAULT_NAME))
+        gateway = build_gateway_config(merged)
+        rooms = build_room_configs(merged)
+        tuning = build_tuning_config(merged)
+        params = RuntimeParams(
+            schedule=build_initial_schedule(merged),
+            w_on=DEFAULT_W_ON,
+            w_off=DEFAULT_W_OFF,
+            waiting_alert_minutes=DEFAULT_WAITING_ALERT_MINUTES,
+            room_offsets={room.room_id: 0.0 for room in rooms},
+        )
+
+        self.engine = HeatingEngine(gateway=gateway, rooms=rooms, params=params, tuning=tuning)
+        self.store = TadoOTthingStore(hass, entry.entry_id)
+
+        self.last_snapshot: EngineSnapshot | None = None
+        self.last_simulated_actions: deque[str] = deque(maxlen=20)
+
+        self._listeners: list[Callable[[], None]] = []
+        self._unsub_state: Callable[[], None] | None = None
+        self._unsub_interval: Callable[[], None] | None = None
+        self._unsub_deadline: Callable[[], None] | None = None
+        self._unsub_knob_timers: dict[str, Callable[[], None]] = {}
+        self._last_ha_write_at: dict[str, datetime] = {}
+
+    def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Subscribe an entity callback to snapshot updates."""
+        self._listeners.append(listener)
+
+        def _remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return _remove
+
+    def _notify_listeners(self) -> None:
+        for listener in list(self._listeners):
+            listener()
+
+    async def async_start(self) -> None:
+        """Load persisted state, attach listeners, and run initial evaluation."""
+        now = dt_util.now()
+        stored = await self.store.async_load()
+        self._restore_from_store(stored, now)
+
+        tracked_entities = self._collect_tracked_entities()
+        if tracked_entities:
+            self._unsub_state = async_track_state_change_event(
+                self.hass,
+                tracked_entities,
+                self._handle_state_change,
+            )
+
+        interval = timedelta(seconds=self.engine.tuning.compensation_interval_s)
+        self._unsub_interval = async_track_time_interval(
+            self.hass,
+            self._handle_periodic_tick,
+            interval,
+        )
+
+        await self.async_evaluate(force_compensation=False)
+
+    async def async_stop(self) -> None:
+        """Cancel all listeners and pending timers."""
+        if self._unsub_state is not None:
+            self._unsub_state()
+            self._unsub_state = None
+        if self._unsub_interval is not None:
+            self._unsub_interval()
+            self._unsub_interval = None
+        if self._unsub_deadline is not None:
+            self._unsub_deadline()
+            self._unsub_deadline = None
+        for unsub in self._unsub_knob_timers.values():
+            unsub()
+        self._unsub_knob_timers.clear()
+
+    def _collect_tracked_entities(self) -> list[str]:
+        entities: list[str] = [self.engine.gateway.ch_climate_entity_id]
+        for optional_entity in (
+            self.engine.gateway.bypass_switch_entity_id,
+            self.engine.gateway.fault_binary_sensor_entity_id,
+            self.engine.gateway.flame_binary_sensor_entity_id,
+            self.engine.gateway.central_thermostat_entity_id,
+        ):
+            if optional_entity:
+                entities.append(optional_entity)
+        for room in self.engine.rooms.values():
+            entities.append(room.trv_entity_id)
+            if room.sensor_entity_id:
+                entities.append(room.sensor_entity_id)
+        return sorted(set(entities))
+
+    def _restore_from_store(self, stored: dict[str, Any], now: datetime) -> None:
+        if not stored:
+            return
+        raw_params = stored.get("params")
+        if isinstance(raw_params, dict):
+            raw_sched = raw_params.get("schedule")
+            if isinstance(raw_sched, list) and raw_sched:
+                try:
+                    entries = [ScheduleEntry.from_dict(item) for item in raw_sched]
+                    validate_schedule(
+                        entries,
+                        target_min=self.engine.tuning.target_min,
+                        target_max=self.engine.tuning.target_max,
+                    )
+                    self.engine.params.schedule = entries
+                except (KeyError, ValueError) as err:
+                    _LOGGER.warning("Ignoring invalid stored schedule: %s", err)
+
+            if "w_on" in raw_params:
+                self.engine.params.w_on = float(raw_params["w_on"])
+            if "w_off" in raw_params:
+                self.engine.params.w_off = float(raw_params["w_off"])
+            if "waiting_alert_minutes" in raw_params:
+                self.engine.params.waiting_alert_minutes = int(raw_params["waiting_alert_minutes"])
+            raw_offsets = raw_params.get("room_offsets")
+            if isinstance(raw_offsets, dict):
+                for room_id in self.engine.rooms:
+                    if room_id in raw_offsets:
+                        self.engine.params.room_offsets[room_id] = float(raw_offsets[room_id])
+
+        raw_engine = stored.get("engine")
+        if isinstance(raw_engine, dict):
+            self.engine.restore_state(raw_engine, now)
+
+    async def _async_save_store(self) -> None:
+        payload = {
+            "params": {
+                "schedule": [entry.to_dict() for entry in self.engine.params.schedule],
+                "w_on": self.engine.params.w_on,
+                "w_off": self.engine.params.w_off,
+                "waiting_alert_minutes": self.engine.params.waiting_alert_minutes,
+                "room_offsets": dict(self.engine.params.room_offsets),
+            },
+            "engine": self.engine.export_state(),
+        }
+        await self.store.async_save(payload)
+
+    def _read_observations(self) -> tuple[GatewayObservation, dict[str, RoomObservation]]:
+        gw = self.engine.gateway
+        ch_state = self.hass.states.get(gw.ch_climate_entity_id)
+        bypass_state = (
+            self.hass.states.get(gw.bypass_switch_entity_id) if gw.bypass_switch_entity_id else None
+        )
+        fault_state = (
+            self.hass.states.get(gw.fault_binary_sensor_entity_id)
+            if gw.fault_binary_sensor_entity_id
+            else None
+        )
+        flame_state = (
+            self.hass.states.get(gw.flame_binary_sensor_entity_id)
+            if gw.flame_binary_sensor_entity_id
+            else None
+        )
+        central_state = (
+            self.hass.states.get(gw.central_thermostat_entity_id)
+            if gw.central_thermostat_entity_id
+            else None
+        )
+
+        gateway_obs = GatewayObservation(
+            ch_available=_is_available(ch_state),
+            ch_hvac_mode=ch_state.state if _is_available(ch_state) and ch_state else None,
+            bypass_available=_is_available(bypass_state),
+            bypass_on=(
+                bypass_state.state == STATE_ON
+                if _is_available(bypass_state) and bypass_state
+                else None
+            ),
+            fault_active=(
+                fault_state.state == STATE_ON
+                if _is_available(fault_state) and fault_state
+                else False
+            ),
+            flame_on=(
+                flame_state.state == STATE_ON
+                if _is_available(flame_state) and flame_state
+                else None
+            ),
+            central_available=_is_available(central_state),
+            central_hvac_mode=(
+                central_state.state if _is_available(central_state) and central_state else None
+            ),
+            central_target_temp=(
+                _parse_float(central_state.attributes.get("temperature"))
+                if _is_available(central_state) and central_state
+                else None
+            ),
+        )
+
+        room_obs: dict[str, RoomObservation] = {}
+        for room_id, room_cfg in self.engine.rooms.items():
+            trv_state = self.hass.states.get(room_cfg.trv_entity_id)
+            sensor_state = (
+                self.hass.states.get(room_cfg.sensor_entity_id)
+                if room_cfg.sensor_entity_id
+                else None
+            )
+            last_reported: datetime | None = None
+            if sensor_state is not None:
+                last_reported = (
+                    getattr(sensor_state, "last_reported", None) or sensor_state.last_updated
+                )
+            room_obs[room_id] = RoomObservation(
+                trv_available=_is_available(trv_state),
+                trv_hvac_mode=trv_state.state if _is_available(trv_state) and trv_state else None,
+                trv_current_temp=(
+                    _parse_float(trv_state.attributes.get("current_temperature"))
+                    if _is_available(trv_state) and trv_state
+                    else None
+                ),
+                trv_target_temp=(
+                    _parse_float(trv_state.attributes.get("temperature"))
+                    if _is_available(trv_state) and trv_state
+                    else None
+                ),
+                sensor_available=_is_available(sensor_state),
+                sensor_temp=(
+                    _parse_float(sensor_state.state)
+                    if _is_available(sensor_state) and sensor_state
+                    else None
+                ),
+                sensor_last_reported=last_reported,
+            )
+
+        return gateway_obs, room_obs
+
+    @callback
+    def _handle_state_change(self, event: Event) -> None:
+        entity_id = event.data.get("entity_id")
+        if not entity_id:
+            return
+        now = dt_util.now()
+
+        # Check if this is a user-adjustable thermostat/TRV outside the echo grace window.
+        if entity_id == self.engine.gateway.central_thermostat_entity_id:
+            if not self._in_echo_grace(entity_id, now):
+                self._schedule_knob_debounce(entity_id, self._on_central_debounce)
+            return
+
+        for room_id, room_cfg in self.engine.rooms.items():
+            if entity_id == room_cfg.trv_entity_id:
+                new_state: State | None = event.data.get("new_state")
+                old_state: State | None = event.data.get("old_state")
+                target_changed = (
+                    old_state is None
+                    or new_state is None
+                    or old_state.attributes.get("temperature")
+                    != new_state.attributes.get("temperature")
+                )
+                if target_changed and not self._in_echo_grace(entity_id, now):
+                    self._schedule_knob_debounce(
+                        entity_id,
+                        lambda _now, rid=room_id: self._on_trv_debounce(rid),
+                    )
+                self.hass.async_create_task(self.async_evaluate())
+                return
+
+        self.hass.async_create_task(self.async_evaluate())
+
+    def _in_echo_grace(self, entity_id: str, now: datetime) -> bool:
+        last_write = self._last_ha_write_at.get(entity_id)
+        if last_write is None:
+            return False
+        return (now - last_write).total_seconds() < self.engine.tuning.write_echo_grace_s
+
+    def _schedule_knob_debounce(
+        self,
+        entity_id: str,
+        callback_fn: Callable[[datetime], Any],
+    ) -> None:
+        if entity_id in self._unsub_knob_timers:
+            self._unsub_knob_timers.pop(entity_id)()
+        self._unsub_knob_timers[entity_id] = async_call_later(
+            self.hass,
+            self.engine.tuning.knob_debounce_s,
+            callback_fn,
+        )
+
+    @callback
+    def _on_central_debounce(self, _now: datetime) -> None:
+        entity_id = self.engine.gateway.central_thermostat_entity_id
+        if entity_id:
+            self._unsub_knob_timers.pop(entity_id, None)
+        now = dt_util.now()
+        gateway_obs, _ = self._read_observations()
+        if self.engine.handle_central_thermostat_change(gateway_obs, now):
+            self.hass.async_create_task(self.async_evaluate(save=True, force_compensation=True))
+
+    @callback
+    def _on_trv_debounce(self, room_id: str) -> None:
+        room_cfg = self.engine.rooms.get(room_id)
+        if room_cfg:
+            self._unsub_knob_timers.pop(room_cfg.trv_entity_id, None)
+        now = dt_util.now()
+        _, room_obs = self._read_observations()
+        if self.engine.handle_trv_knob_change(room_id, room_obs[room_id], now):
+            self.hass.async_create_task(self.async_evaluate(save=True))
+
+    @callback
+    def _handle_periodic_tick(self, _now: datetime) -> None:
+        self.hass.async_create_task(self.async_evaluate(force_compensation=True))
+
+    @callback
+    def _handle_deadline_tick(self, _now: datetime) -> None:
+        self._unsub_deadline = None
+        self.hass.async_create_task(self.async_evaluate(save=True))
+
+    def _schedule_next_deadline(self, now: datetime) -> None:
+        if self._unsub_deadline is not None:
+            self._unsub_deadline()
+            self._unsub_deadline = None
+        deadline = self.engine.next_deadline(now)
+        if deadline is None:
+            return
+        delay = max(1.0, (deadline - now).total_seconds())
+        self._unsub_deadline = async_call_later(self.hass, delay, self._handle_deadline_tick)
+
+    async def async_evaluate(
+        self,
+        *,
+        force_compensation: bool = False,
+        reenable_off_trv_rooms: set[str] | None = None,
+        save: bool = False,
+    ) -> EngineSnapshot:
+        """Run one engine evaluation cycle, execute allowed actions, and update entities."""
+        now = dt_util.now()
+        gateway_obs, room_obs = self._read_observations()
+        snapshot = self.engine.evaluate(
+            now,
+            gateway_obs,
+            room_obs,
+            force_compensation=force_compensation,
+            reenable_off_trv_rooms=reenable_off_trv_rooms,
+        )
+        await self._apply_snapshot(snapshot, now, save=save)
+        return snapshot
+
+    async def _apply_snapshot(
+        self,
+        snapshot: EngineSnapshot,
+        now: datetime,
+        *,
+        save: bool,
+    ) -> None:
+        self.last_snapshot = snapshot
+        await self._async_execute_actions(snapshot.actions, snapshot.simulated_actions, now)
+        self._schedule_next_deadline(now)
+        if save:
+            await self._async_save_store()
+        self._notify_listeners()
+
+    async def _async_execute_actions(
+        self,
+        actions: list[EngineAction],
+        simulated_actions: list[EngineAction],
+        now: datetime,
+    ) -> None:
+        for sim in simulated_actions:
+            summary = f"[DRY-RUN] {sim!r}"
+            self.last_simulated_actions.appendleft(summary)
+            _LOGGER.info("%s", summary)
+
+        for action in actions:
+            if isinstance(action, SetTrvState):
+                self._last_ha_write_at[action.entity_id] = now
+                if action.hvac_mode == "off":
+                    await self.hass.services.async_call(
+                        "climate",
+                        "set_hvac_mode",
+                        {"entity_id": action.entity_id, "hvac_mode": "off"},
+                        blocking=False,
+                    )
+                else:
+                    await self.hass.services.async_call(
+                        "climate",
+                        "set_hvac_mode",
+                        {"entity_id": action.entity_id, "hvac_mode": action.hvac_mode},
+                        blocking=False,
+                    )
+                    if action.temperature is not None:
+                        await self.hass.services.async_call(
+                            "climate",
+                            "set_temperature",
+                            {"entity_id": action.entity_id, "temperature": action.temperature},
+                            blocking=False,
+                        )
+            elif isinstance(action, SetCentralThermostatState):
+                self._last_ha_write_at[action.entity_id] = now
+                await self.hass.services.async_call(
+                    "climate",
+                    "set_hvac_mode",
+                    {"entity_id": action.entity_id, "hvac_mode": action.hvac_mode},
+                    blocking=False,
+                )
+                if action.hvac_mode != "off" and action.temperature is not None:
+                    await self.hass.services.async_call(
+                        "climate",
+                        "set_temperature",
+                        {"entity_id": action.entity_id, "temperature": action.temperature},
+                        blocking=False,
+                    )
+            elif isinstance(action, SetChMode):
+                await self.hass.services.async_call(
+                    "climate",
+                    "set_hvac_mode",
+                    {"entity_id": action.entity_id, "hvac_mode": action.hvac_mode},
+                    blocking=False,
+                )
+            elif isinstance(action, SetBypass):
+                service = "turn_on" if action.enabled else "turn_off"
+                await self.hass.services.async_call(
+                    "switch",
+                    service,
+                    {"entity_id": action.entity_id},
+                    blocking=False,
+                )
+            elif isinstance(action, ShowNotification):
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "create",
+                    {
+                        "notification_id": action.notification_id,
+                        "title": action.title,
+                        "message": action.message,
+                    },
+                    blocking=False,
+                )
+            elif isinstance(action, DismissNotification):
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "dismiss",
+                    {"notification_id": action.notification_id},
+                    blocking=False,
+                )
+            elif isinstance(action, EmitEvent):
+                self.hass.bus.async_fire(action.event_type, action.data)
+
+    # Public control methods invoked by entities and services.
+
+    async def async_set_ha_control(self, enabled: bool) -> None:
+        """Toggle HA control with safe bypass transitions."""
+        now = dt_util.now()
+        gateway_obs, room_obs = self._read_observations()
+        snapshot = self.engine.set_ha_control(enabled, now, gateway_obs, room_obs)
+        await self._apply_snapshot(snapshot, now, save=True)
+
+    async def async_set_simulation_mode(self, enabled: bool) -> None:
+        """Toggle simulation/dry-run mode."""
+        self.engine.set_simulation_mode(enabled)
+        await self.async_evaluate(force_compensation=not enabled, save=True)
+
+    async def async_set_heating_enabled(self, enabled: bool) -> None:
+        """Turn the central logical heating entity on or off (without touching bypass)."""
+        now = dt_util.now()
+        gateway_obs, room_obs = self._read_observations()
+        snapshot = self.engine.set_heating_enabled(enabled, now, gateway_obs, room_obs)
+        await self._apply_snapshot(snapshot, now, save=True)
+
+    async def async_set_general_override(
+        self,
+        mode: ScheduleMode,
+        target_temp: float | None,
+    ) -> None:
+        """Set a general override until the next schedule transition."""
+        now = dt_util.now()
+        self.engine.set_general_override(mode, target_temp, now)
+        await self.async_evaluate(
+            force_compensation=True,
+            reenable_off_trv_rooms=set(self.engine.rooms.keys())
+            if mode == ScheduleMode.HEAT
+            else None,
+            save=True,
+        )
+
+    async def async_set_room_override(
+        self,
+        room_id: str,
+        mode: ScheduleMode,
+        target_temp: float | None,
+    ) -> None:
+        """Set a temporary per-room override until the next schedule transition."""
+        now = dt_util.now()
+        self.engine.set_room_override(room_id, mode, target_temp, now)
+        await self.async_evaluate(
+            force_compensation=True,
+            reenable_off_trv_rooms={room_id} if mode == ScheduleMode.HEAT else None,
+            save=True,
+        )
+
+    async def async_resume_schedule(self) -> None:
+        """Clear all overrides and immediately realign with the active schedule."""
+        now = dt_util.now()
+        reenable = self.engine.resume_schedule(now)
+        await self.async_evaluate(
+            force_compensation=True,
+            reenable_off_trv_rooms=reenable,
+            save=True,
+        )
+
+    async def async_resume_room(self, room_id: str) -> None:
+        """Clear a single room's override and realign it with the global target."""
+        now = dt_util.now()
+        reenable = self.engine.resume_room(room_id, now)
+        await self.async_evaluate(
+            force_compensation=True,
+            reenable_off_trv_rooms=reenable,
+            save=True,
+        )
+
+    async def async_set_w_on(self, watts: float) -> None:
+        """Update the start watt threshold."""
+        if watts <= self.engine.params.w_off:
+            raise ValueError("Start threshold must be greater than stop threshold")
+        self.engine.params.w_on = watts
+        await self.async_evaluate(save=True)
+
+    async def async_set_w_off(self, watts: float) -> None:
+        """Update the stop watt threshold."""
+        if watts >= self.engine.params.w_on:
+            raise ValueError("Stop threshold must be lower than start threshold")
+        self.engine.params.w_off = watts
+        await self.async_evaluate(save=True)
+
+    async def async_set_waiting_alert_minutes(self, minutes: int) -> None:
+        """Update the waiting-room alert delay in minutes."""
+        self.engine.params.waiting_alert_minutes = minutes
+        await self.async_evaluate(save=True)
+
+    async def async_set_room_offset(self, room_id: str, offset: float) -> None:
+        """Update a room's static comfort offset."""
+        self.engine.params.room_offsets[room_id] = offset
+        await self.async_evaluate(force_compensation=True, save=True)
+
+    async def async_set_schedule(self, entries: list[ScheduleEntry]) -> None:
+        """Replace and persist the active global weekly schedule."""
+        validate_schedule(
+            entries,
+            target_min=self.engine.tuning.target_min,
+            target_max=self.engine.tuning.target_max,
+        )
+        self.engine.params.schedule = list(entries)
+        await self.async_evaluate(force_compensation=True, save=True)

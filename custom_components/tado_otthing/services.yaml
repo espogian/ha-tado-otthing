@@ -1,0 +1,27 @@
+resume_schedule:
+  name: Resume schedule
+  description: Clear all active general and per-room overrides and immediately realign with the active global schedule.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple controller instances are configured.
+      required: false
+      selector:
+        text:
+
+set_schedule:
+  name: Set schedule
+  description: Replace and persist the global weekly schedule entries.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional config entry ID when multiple controller instances are configured.
+      required: false
+      selector:
+        text:
+    entries:
+      name: Schedule entries
+      description: List of schedule transition objects with entry_id, days (0=Mon..6=Sun), start_time (HH:MM), mode (heat/off), target_temp, and optional label.
+      required: true
+      selector:
+        object:
