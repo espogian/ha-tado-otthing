@@ -10,6 +10,54 @@ from .models import ScheduleEntry, ScheduleEvaluation, ScheduleMode
 ALL_DAYS: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6)
 WEEKDAYS: tuple[int, ...] = (0, 1, 2, 3, 4)
 WEEKENDS: tuple[int, ...] = (5, 6)
+DAY_NAMES: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def format_days(days: Sequence[int]) -> str:
+    """Format a sequence of weekday indices (0=Mon..6=Sun) compactly."""
+    unique = tuple(sorted({int(d) for d in days}))
+    if unique == ALL_DAYS:
+        return "Mon-Sun"
+    if unique == WEEKDAYS:
+        return "Mon-Fri"
+    if unique == WEEKENDS:
+        return "Sat-Sun"
+    return ", ".join(DAY_NAMES[d] for d in unique if 0 <= d <= 6)
+
+
+def format_entry_label(entry: ScheduleEntry) -> str:
+    """Format a concise human-readable label for a schedule entry."""
+    name = entry.label or entry.entry_id
+    days_label = format_days(entry.days)
+    time_label = entry.start_time.strftime("%H:%M")
+    if entry.mode == ScheduleMode.HEAT and entry.target_temp is not None:
+        return f"{name} — {days_label} {time_label} (heat {entry.target_temp:.1f}°C)"
+    return f"{name} — {days_label} {time_label} (off)"
+
+
+def format_schedule_summary(entries: Sequence[ScheduleEntry]) -> str:
+    """Render the active weekly schedule as a compact Markdown table."""
+    if not entries:
+        return "No schedule blocks configured."
+    sorted_entries = sorted(
+        entries,
+        key=lambda e: (min(e.days) if e.days else 7, e.start_time),
+    )
+    lines = [
+        "| Block | Days | Start | Target |",
+        "| :--- | :--- | :---: | :---: |",
+    ]
+    for entry in sorted_entries:
+        name = entry.label or entry.entry_id
+        days_label = format_days(entry.days)
+        time_label = entry.start_time.strftime("%H:%M")
+        target = (
+            f"{entry.target_temp:.1f}°C"
+            if entry.mode == ScheduleMode.HEAT and entry.target_temp is not None
+            else "OFF"
+        )
+        lines.append(f"| {name} | {days_label} | {time_label} | {target} |")
+    return "\n".join(lines)
 
 
 def default_two_slot_schedule(

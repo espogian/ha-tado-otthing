@@ -16,6 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import TadoOTthingCoordinator
 from .entity import TadoOTthingControllerEntity, TadoOTthingRoomEntity
+from .schedule import format_schedule_summary
 
 
 async def async_setup_entry(
@@ -107,6 +108,10 @@ class ActiveScheduleBlockSensor(TadoOTthingControllerEntity, SensorEntity):
         return {
             "mode": snap.active_slot_mode.value,
             "next_transition": snap.next_transition.isoformat(),
+            "schedule_entries": [
+                entry.to_dict() for entry in self.coordinator.engine.params.schedule
+            ],
+            "schedule_summary": format_schedule_summary(self.coordinator.engine.params.schedule),
         }
 
 

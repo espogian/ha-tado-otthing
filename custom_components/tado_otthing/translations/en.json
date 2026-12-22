@@ -89,14 +89,32 @@
       },
       "schedule_menu": {
         "title": "Global weekly schedule",
+        "description": "Current schedule:\n\n{schedule_summary}",
         "menu_options": {
           "add_schedule_entry": "Add schedule block",
+          "edit_schedule_entry": "Edit schedule block",
           "remove_schedule_entry": "Remove schedule block",
           "apply_schedule_preset": "Apply schedule preset"
         }
       },
       "add_schedule_entry": {
         "title": "Add schedule block",
+        "data": {
+          "label": "Label (optional)",
+          "days": "Days",
+          "start_time": "Start time",
+          "mode": "Mode",
+          "target_temp": "Target temperature (used in Heat mode)"
+        }
+      },
+      "edit_schedule_entry": {
+        "title": "Select schedule block to edit",
+        "data": {
+          "entry_id": "Schedule block"
+        }
+      },
+      "edit_schedule_entry_detail": {
+        "title": "Edit schedule block",
         "data": {
           "label": "Label (optional)",
           "days": "Days",
@@ -137,6 +155,7 @@
     },
     "abort": {
       "room_not_found": "The selected room could not be found.",
+      "entry_not_found": "The selected schedule block could not be found.",
       "cannot_remove_last_room": "At least one room must remain configured.",
       "cannot_remove_last_entry": "At least one schedule block must remain configured.",
       "schedule_updated": "Global schedule updated.",

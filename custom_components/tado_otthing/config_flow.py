@@ -54,7 +54,13 @@ from .const import (
     PRESET_WEEKDAY_WEEKEND,
 )
 from .models import ScheduleEntry, ScheduleMode
-from .schedule import default_two_slot_schedule, validate_schedule, weekday_weekend_preset
+from .schedule import (
+    default_two_slot_schedule,
+    format_entry_label,
+    format_schedule_summary,
+    validate_schedule,
+    weekday_weekend_preset,
+)
 
 _DAY_OPTIONS = [
     SelectOptionDict(value="0", label="Monday"),
@@ -138,6 +144,52 @@ def _room_schema(defaults: dict[str, Any], include_add_another: bool = False) ->
     if include_add_another:
         fields[vol.Optional("add_another", default=False)] = BooleanSelector()
     return vol.Schema(fields)
+
+
+def _schedule_entry_schema(defaults: dict[str, Any]) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Optional("label", default=defaults.get("label", "")): TextSelector(),
+            vol.Required(
+                "days",
+                default=defaults.get("days", ["0", "1", "2", "3", "4", "5", "6"]),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=_DAY_OPTIONS,
+                    multiple=True,
+                    mode=SelectSelectorMode.LIST,
+                )
+            ),
+            vol.Required(
+                "start_time",
+                default=defaults.get("start_time", "06:00:00"),
+            ): TimeSelector(),
+            vol.Required(
+                "mode",
+                default=defaults.get("mode", ScheduleMode.HEAT.value),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=[
+                        SelectOptionDict(value=ScheduleMode.HEAT.value, label="Heat"),
+                        SelectOptionDict(value=ScheduleMode.OFF.value, label="Off"),
+                    ],
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(
+                "target_temp",
+                default=defaults.get("target_temp", 19.0),
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=DEFAULT_TARGET_MIN,
+                    max=DEFAULT_TARGET_MAX,
+                    step=0.5,
+                    unit_of_measurement="°C",
+                    mode=NumberSelectorMode.BOX,
+                )
+            ),
+        }
+    )
 
 
 class TadoOTthingConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -407,14 +459,22 @@ class TadoOTthingOptionsFlow(OptionsFlow):
         self,
         _user_input: dict[str, Any] | None = None,
     ) -> ConfigFlowResult:
-        """Show schedule management menu."""
+        """Show schedule management menu with a live summary table."""
+        coordinator = self._coordinator()
+        summary = (
+            format_schedule_summary(coordinator.engine.params.schedule)
+            if coordinator is not None
+            else "Integration is not currently loaded."
+        )
         return self.async_show_menu(
             step_id="schedule_menu",
             menu_options=[
                 "add_schedule_entry",
+                "edit_schedule_entry",
                 "remove_schedule_entry",
                 "apply_schedule_preset",
             ],
+            description_placeholders={"schedule_summary": summary},
         )
 
     async def async_step_add_schedule_entry(
@@ -465,40 +525,90 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                 await coordinator.async_set_schedule(candidate)
                 return self.async_abort(reason="schedule_updated")
 
-        schema = vol.Schema(
-            {
-                vol.Optional("label", default=""): TextSelector(),
-                vol.Required("days", default=["0", "1", "2", "3", "4", "5", "6"]): SelectSelector(
-                    SelectSelectorConfig(
-                        options=_DAY_OPTIONS,
-                        multiple=True,
-                        mode=SelectSelectorMode.LIST,
-                    )
-                ),
-                vol.Required("start_time", default="06:00:00"): TimeSelector(),
-                vol.Required("mode", default=ScheduleMode.HEAT.value): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(value=ScheduleMode.HEAT.value, label="Heat"),
-                            SelectOptionDict(value=ScheduleMode.OFF.value, label="Off"),
-                        ],
-                        mode=SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                vol.Optional("target_temp", default=19.0): NumberSelector(
-                    NumberSelectorConfig(
-                        min=DEFAULT_TARGET_MIN,
-                        max=DEFAULT_TARGET_MAX,
-                        step=0.5,
-                        unit_of_measurement="°C",
-                        mode=NumberSelectorMode.BOX,
-                    )
-                ),
-            }
-        )
         return self.async_show_form(
             step_id="add_schedule_entry",
-            data_schema=schema,
+            data_schema=_schedule_entry_schema(user_input or {}),
+            errors=errors,
+        )
+
+    async def async_step_edit_schedule_entry(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Select an existing schedule transition block to edit."""
+        coordinator = self._coordinator()
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        entries: list[ScheduleEntry] = list(coordinator.engine.params.schedule)
+        if user_input is not None:
+            self._selected_entry_id = str(user_input["entry_id"])
+            return await self.async_step_edit_schedule_entry_detail()
+
+        options = [SelectOptionDict(value=e.entry_id, label=format_entry_label(e)) for e in entries]
+        return self.async_show_form(
+            step_id="edit_schedule_entry",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("entry_id"): SelectSelector(
+                        SelectSelectorConfig(options=options, mode=SelectSelectorMode.DROPDOWN)
+                    )
+                }
+            ),
+        )
+
+    async def async_step_edit_schedule_entry_detail(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Edit the selected global schedule transition block."""
+        coordinator = self._coordinator()
+        if coordinator is None:
+            return self.async_abort(reason="not_loaded")
+        entries: list[ScheduleEntry] = list(coordinator.engine.params.schedule)
+        current = next((e for e in entries if e.entry_id == self._selected_entry_id), None)
+        if current is None:
+            return self.async_abort(reason="entry_not_found")
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            raw_time = str(user_input["start_time"])
+            parts = raw_time.split(":")
+            start_time = time(int(parts[0]), int(parts[1]))
+            mode = ScheduleMode(str(user_input["mode"]))
+            target_temp = (
+                float(user_input["target_temp"])
+                if mode == ScheduleMode.HEAT and user_input.get("target_temp") is not None
+                else None
+            )
+            label = str(user_input.get("label", "")).strip()
+            days = tuple(sorted({int(d) for d in user_input["days"]}))
+            updated_entry = ScheduleEntry(
+                entry_id=current.entry_id,
+                days=days,
+                start_time=start_time,
+                mode=mode,
+                target_temp=target_temp,
+                label=label,
+            )
+            candidate = [updated_entry if e.entry_id == current.entry_id else e for e in entries]
+            try:
+                validate_schedule(candidate, DEFAULT_TARGET_MIN, DEFAULT_TARGET_MAX)
+            except ValueError:
+                errors["base"] = "invalid_schedule"
+            else:
+                await coordinator.async_set_schedule(candidate)
+                return self.async_abort(reason="schedule_updated")
+
+        defaults = user_input or {
+            "label": current.label,
+            "days": [str(d) for d in current.days],
+            "start_time": current.start_time.strftime("%H:%M:%S"),
+            "mode": current.mode.value,
+            "target_temp": current.target_temp if current.target_temp is not None else 19.0,
+        }
+        return self.async_show_form(
+            step_id="edit_schedule_entry_detail",
+            data_schema=_schedule_entry_schema(defaults),
             errors=errors,
         )
 
@@ -520,16 +630,7 @@ class TadoOTthingOptionsFlow(OptionsFlow):
             await coordinator.async_set_schedule(remaining)
             return self.async_abort(reason="schedule_updated")
 
-        options = [
-            SelectOptionDict(
-                value=e.entry_id,
-                label=(
-                    f"{e.label or e.entry_id} — {e.start_time.strftime('%H:%M')} "
-                    f"({e.mode.value}{f' {e.target_temp}°C' if e.target_temp is not None else ''})"
-                ),
-            )
-            for e in entries
-        ]
+        options = [SelectOptionDict(value=e.entry_id, label=format_entry_label(e)) for e in entries]
         return self.async_show_form(
             step_id="remove_schedule_entry",
             data_schema=vol.Schema(

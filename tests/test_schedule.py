@@ -12,6 +12,9 @@ from custom_components.tado_otthing.schedule import (
     ALL_DAYS,
     default_two_slot_schedule,
     evaluate_schedule,
+    format_days,
+    format_entry_label,
+    format_schedule_summary,
     validate_schedule,
     weekday_weekend_preset,
 )
@@ -146,3 +149,23 @@ def test_validation_rejects_invalid_schedules() -> None:
 
     with pytest.raises(ValueError, match="timezone-aware"):
         evaluate_schedule(default_two_slot_schedule(), datetime(2026, 12, 22, 10, 0))
+
+
+def test_format_helpers_and_summary_table() -> None:
+    assert format_days((0, 1, 2, 3, 4, 5, 6)) == "Mon-Sun"
+    assert format_days((0, 1, 2, 3, 4)) == "Mon-Fri"
+    assert format_days((5, 6)) == "Sat-Sun"
+    assert format_days((2, 0, 4)) == "Mon, Wed, Fri"
+
+    heat_entry = ScheduleEntry("morning", ALL_DAYS, time(6, 0), ScheduleMode.HEAT, 19.0, "Comfort")
+    off_entry = ScheduleEntry("night", (0, 2, 4), time(21, 30), ScheduleMode.OFF, None, "Night")
+    assert format_entry_label(heat_entry) == "Comfort — Mon-Sun 06:00 (heat 19.0°C)"
+    assert format_entry_label(off_entry) == "Night — Mon, Wed, Fri 21:30 (off)"
+
+    table = format_schedule_summary([off_entry, heat_entry])
+    assert "| Block | Days | Start | Target |" in table
+    assert "| Comfort | Mon-Sun | 06:00 | 19.0°C |" in table
+    assert "| Night | Mon, Wed, Fri | 21:30 | OFF |" in table
+    # Sorted by (min(day), start_time) -> Comfort (day 0, 06:00) before Night (day 0, 21:30)
+    assert table.index("Comfort") < table.index("Night")
+    assert format_schedule_summary([]) == "No schedule blocks configured."

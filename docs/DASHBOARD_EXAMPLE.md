@@ -32,6 +32,11 @@ cards:
       - entity: number.home_heating_stop_power_threshold
       - entity: number.home_heating_waiting_alert_delay
 
+  - type: markdown
+    title: Active Global Schedule
+    content: >-
+      {{ state_attr('sensor.home_heating_active_schedule_block', 'schedule_summary') }}
+
   - type: grid
     columns: 2
     square: false
