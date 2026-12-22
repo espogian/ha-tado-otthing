@@ -126,6 +126,7 @@ class TuningConfig:
     ch_on_delay_s: int = 120
     ch_off_delay_s: int = 120
     sensor_stale_timeout_s: int = 3600
+    startup_grace_s: int = 60
     ch_enable_hvac_mode: str = "auto"
 
 

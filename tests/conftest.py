@@ -141,4 +141,5 @@ def live_engine() -> HeatingEngine:
     )
     engine.ha_control = True
     engine.simulation_mode = False
+    engine.mark_started(datetime(2026, 1, 1, 0, 0, tzinfo=ROME))
     return engine

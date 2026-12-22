@@ -103,8 +103,16 @@ class HeatingEngine:
         # Diagnostic notification state
         self.sensor_fallback_notified: dict[str, bool] = {room_id: False for room_id in self.rooms}
         self.fault_notified: bool = False
+        self.started_at: datetime | None = None
+        self._has_pending_startup_alert: bool = False
         self.last_compensation_at: datetime | None = None
         self._last_slot_started_at: datetime | None = None
+
+    def mark_started(self, now: datetime) -> None:
+        """Record the controller startup instant used for the notification grace period."""
+        _ensure_aware(now)
+        self.started_at = now
+        self._has_pending_startup_alert = False
 
     def export_state(self) -> dict[str, Any]:
         """Export persistent engine state to a JSON-compatible dictionary."""
@@ -437,6 +445,10 @@ class HeatingEngine:
             candidates.append(
                 self.waiting_since + timedelta(minutes=self.params.waiting_alert_minutes)
             )
+        if self._has_pending_startup_alert and self.started_at is not None:
+            from datetime import timedelta
+
+            candidates.append(self.started_at + timedelta(seconds=self.tuning.startup_grace_s))
 
         future = [ts for ts in candidates if ts > now]
         return min(future) if future else None
@@ -452,6 +464,10 @@ class HeatingEngine:
     ) -> EngineSnapshot:
         """Run one full control cycle and return the resulting snapshot and actions."""
         _ensure_aware(now)
+        if self.started_at is None:
+            self.started_at = now
+        in_startup_grace = (now - self.started_at).total_seconds() < self.tuning.startup_grace_s
+        self._has_pending_startup_alert = False
         reenable_set = reenable_off_trv_rooms or set()
         sched = evaluate_schedule(self.params.schedule, now)
 
@@ -505,7 +521,10 @@ class HeatingEngine:
                 valid_room_temps.append(room_temp)
 
             self._evaluate_sensor_fallback_notification(
-                room_cfg, sensor_fallback, non_write_actions
+                room_cfg,
+                sensor_fallback,
+                non_write_actions,
+                in_startup_grace=in_startup_grace,
             )
 
             # Compute local TRV compensation.
@@ -615,7 +634,10 @@ class HeatingEngine:
         # Evaluate central heating consent gate.
         fault_active = gateway_obs.fault_active or (not any_trv_available)
         self._evaluate_fault_notification(
-            gateway_obs.fault_active, any_trv_available, non_write_actions
+            gateway_obs.fault_active,
+            any_trv_available,
+            non_write_actions,
+            in_startup_grace=in_startup_grace,
         )
 
         ch_status, ch_reason = self._evaluate_ch_consent(
@@ -1020,34 +1042,57 @@ class HeatingEngine:
         room_cfg: RoomConfig,
         sensor_fallback: bool,
         actions: list[EngineAction],
+        *,
+        in_startup_grace: bool = False,
     ) -> None:
         notif_id = f"{NOTIF_FALLBACK_PREFIX}_{room_cfg.room_id}"
         was_notified = self.sensor_fallback_notified.get(room_cfg.room_id, False)
-        if sensor_fallback and not was_notified:
-            self.sensor_fallback_notified[room_cfg.room_id] = True
-            message = (
-                f"External sensor for '{room_cfg.name}' is unavailable or stale. "
-                "Using TRV temperature with zero compensation bias."
-            )
-            actions.append(
-                ShowNotification(
-                    notification_id=notif_id,
-                    title="Room Sensor Fallback",
-                    message=message,
+        if not self.ha_control:
+            if was_notified:
+                self.sensor_fallback_notified[room_cfg.room_id] = False
+                actions.append(DismissNotification(notification_id=notif_id))
+                actions.append(
+                    EmitEvent(
+                        event_type=EVENT_SENSOR_FALLBACK,
+                        data={
+                            "room_id": room_cfg.room_id,
+                            "room_name": room_cfg.name,
+                            "sensor_entity_id": room_cfg.sensor_entity_id,
+                            "active": False,
+                        },
+                    )
                 )
-            )
-            actions.append(
-                EmitEvent(
-                    event_type=EVENT_SENSOR_FALLBACK,
-                    data={
-                        "room_id": room_cfg.room_id,
-                        "room_name": room_cfg.name,
-                        "sensor_entity_id": room_cfg.sensor_entity_id,
-                        "active": True,
-                    },
+            return
+
+        if sensor_fallback:
+            if in_startup_grace:
+                self._has_pending_startup_alert = True
+                return
+            if not was_notified:
+                self.sensor_fallback_notified[room_cfg.room_id] = True
+                message = (
+                    f"External sensor for '{room_cfg.name}' is unavailable or stale. "
+                    "Using TRV temperature with zero compensation bias."
                 )
-            )
-        elif not sensor_fallback and was_notified:
+                actions.append(
+                    ShowNotification(
+                        notification_id=notif_id,
+                        title="Room Sensor Fallback",
+                        message=message,
+                    )
+                )
+                actions.append(
+                    EmitEvent(
+                        event_type=EVENT_SENSOR_FALLBACK,
+                        data={
+                            "room_id": room_cfg.room_id,
+                            "room_name": room_cfg.name,
+                            "sensor_entity_id": room_cfg.sensor_entity_id,
+                            "active": True,
+                        },
+                    )
+                )
+        elif was_notified:
             self.sensor_fallback_notified[room_cfg.room_id] = False
             actions.append(DismissNotification(notification_id=notif_id))
             actions.append(
@@ -1067,29 +1112,47 @@ class HeatingEngine:
         gateway_fault: bool,
         any_trv_available: bool,
         actions: list[EngineAction],
+        *,
+        in_startup_grace: bool = False,
     ) -> None:
         fault_now = gateway_fault or not any_trv_available
-        if fault_now and not self.fault_notified:
-            self.fault_notified = True
-            reason = (
-                "OTthing gateway reported a fault."
-                if gateway_fault
-                else "All configured TRV entities are unavailable."
-            )
-            actions.append(
-                ShowNotification(
-                    notification_id=NOTIF_FAULT_PREFIX,
-                    title="Heating Controller Fault",
-                    message=f"{reason} Central heating consent has been revoked.",
+        if not self.ha_control:
+            if self.fault_notified:
+                self.fault_notified = False
+                actions.append(DismissNotification(notification_id=NOTIF_FAULT_PREFIX))
+                actions.append(
+                    EmitEvent(
+                        event_type=EVENT_FAULT,
+                        data={"reason": "cleared", "active": False},
+                    )
                 )
-            )
-            actions.append(
-                EmitEvent(
-                    event_type=EVENT_FAULT,
-                    data={"reason": reason, "active": True},
+            return
+
+        if fault_now:
+            if in_startup_grace:
+                self._has_pending_startup_alert = True
+                return
+            if not self.fault_notified:
+                self.fault_notified = True
+                reason = (
+                    "OTthing gateway reported a fault."
+                    if gateway_fault
+                    else "All configured TRV entities are unavailable."
                 )
-            )
-        elif not fault_now and self.fault_notified:
+                actions.append(
+                    ShowNotification(
+                        notification_id=NOTIF_FAULT_PREFIX,
+                        title="Heating Controller Fault",
+                        message=f"{reason} Central heating consent has been revoked.",
+                    )
+                )
+                actions.append(
+                    EmitEvent(
+                        event_type=EVENT_FAULT,
+                        data={"reason": reason, "active": True},
+                    )
+                )
+        elif self.fault_notified:
             self.fault_notified = False
             actions.append(DismissNotification(notification_id=NOTIF_FAULT_PREFIX))
             actions.append(

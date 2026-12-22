@@ -9,7 +9,12 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STARTED,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.event import (
     async_call_later,
@@ -47,6 +52,7 @@ from .const import (
     DEFAULT_KNOB_DELTA_THRESHOLD,
     DEFAULT_NAME,
     DEFAULT_SENSOR_STALE_TIMEOUT_S,
+    DEFAULT_STARTUP_GRACE_S,
     DEFAULT_TARGET_MAX,
     DEFAULT_TARGET_MIN,
     DEFAULT_TRV_MAX,
@@ -149,6 +155,7 @@ def build_tuning_config(config: dict[str, Any]) -> TuningConfig:
         sensor_stale_timeout_s=int(
             raw.get("sensor_stale_timeout_s", DEFAULT_SENSOR_STALE_TIMEOUT_S)
         ),
+        startup_grace_s=int(raw.get("startup_grace_s", DEFAULT_STARTUP_GRACE_S)),
         ch_enable_hvac_mode=str(raw.get("ch_enable_hvac_mode", DEFAULT_CH_ENABLE_HVAC_MODE)),
     )
 
@@ -195,6 +202,7 @@ class TadoOTthingCoordinator:
         self._unsub_state: Callable[[], None] | None = None
         self._unsub_interval: Callable[[], None] | None = None
         self._unsub_deadline: Callable[[], None] | None = None
+        self._unsub_started: Callable[[], None] | None = None
         self._unsub_knob_timers: dict[str, Callable[[], None]] = {}
         self._last_ha_write_at: dict[str, datetime] = {}
 
@@ -217,6 +225,20 @@ class TadoOTthingCoordinator:
         now = dt_util.now()
         stored = await self.store.async_load()
         self._restore_from_store(stored, now)
+        self.engine.mark_started(now)
+
+        if not self.hass.is_running:
+
+            @callback
+            def _handle_ha_started(_event: Event) -> None:
+                self._unsub_started = None
+                self.engine.mark_started(dt_util.now())
+                self.hass.async_create_task(self.async_evaluate())
+
+            self._unsub_started = self.hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STARTED,
+                _handle_ha_started,
+            )
 
         tracked_entities = self._collect_tracked_entities()
         if tracked_entities:
@@ -246,6 +268,9 @@ class TadoOTthingCoordinator:
         if self._unsub_deadline is not None:
             self._unsub_deadline()
             self._unsub_deadline = None
+        if self._unsub_started is not None:
+            self._unsub_started()
+            self._unsub_started = None
         for unsub in self._unsub_knob_timers.values():
             unsub()
         self._unsub_knob_timers.clear()

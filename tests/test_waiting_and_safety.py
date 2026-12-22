@@ -122,3 +122,62 @@ def test_auto_manage_bypass_false_never_touches_bypass() -> None:
 
     snap_off = engine.set_ha_control(False, now + timedelta(minutes=5), make_gateway_obs(), obs)
     assert not any(isinstance(a, SetBypass) for a in snap_off.actions)
+
+
+def test_startup_grace_suppresses_transient_boot_notifications_and_alerts_if_persists(
+    live_engine: HeatingEngine,
+) -> None:
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    live_engine.mark_started(t0)
+
+    # room_a sensor unavailable at boot, room_b recovers during grace
+    obs_boot = {
+        rid: make_room_obs(t0, room_temp=19.0, sensor_available=rid not in ("room_a", "room_b"))
+        for rid in live_engine.rooms
+    }
+    snap_boot = live_engine.evaluate(t0, make_gateway_obs(), obs_boot)
+    assert snap_boot.rooms["room_a"].sensor_fallback is True
+    assert snap_boot.rooms["room_b"].sensor_fallback is True
+    assert not any(isinstance(a, (ShowNotification, EmitEvent)) for a in snap_boot.actions)
+    assert live_engine.next_deadline(t0) == t0 + timedelta(seconds=60)
+
+    # room_b recovers at +40s -> still in grace, zero alerts emitted
+    obs_mid = {
+        **obs_boot,
+        "room_b": make_room_obs(t0 + timedelta(seconds=40), room_temp=19.0, sensor_available=True),
+    }
+    snap_mid = live_engine.evaluate(t0 + timedelta(seconds=40), make_gateway_obs(), obs_mid)
+    assert not any(isinstance(a, (ShowNotification, EmitEvent)) for a in snap_mid.actions)
+
+    # At +60s grace ends: room_a still offline -> alerts now, room_b never alerted
+    snap_after = live_engine.evaluate(t0 + timedelta(seconds=60), make_gateway_obs(), obs_mid)
+    notifs = [a for a in snap_after.actions if isinstance(a, ShowNotification)]
+    assert len(notifs) == 1
+    assert "Room A" in notifs[0].message
+
+
+def test_ha_control_off_suppresses_and_dismisses_notifications() -> None:
+    params = RuntimeParams(schedule=default_two_slot_schedule())
+    engine = HeatingEngine(make_gateway(), make_rooms(), params)
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    engine.mark_started(t0 - timedelta(minutes=5))
+
+    obs_offline = {
+        rid: make_room_obs(t0, room_temp=19.0, sensor_available=(rid != "room_a"))
+        for rid in engine.rooms
+    }
+    # HA control is OFF -> suppress sensor fallback & gateway fault notifications
+    snap_off = engine.evaluate(t0, make_gateway_obs(fault_active=True), obs_offline)
+    assert snap_off.fault_active is True
+    assert snap_off.rooms["room_a"].sensor_fallback is True
+    assert not any(isinstance(a, (ShowNotification, EmitEvent)) for a in snap_off.actions)
+
+    # Enable HA control (past grace) -> notifications appear
+    snap_on = engine.set_ha_control(True, t0, make_gateway_obs(fault_active=False), obs_offline)
+    assert any(isinstance(a, ShowNotification) for a in snap_on.actions)
+
+    # Disable HA control -> active diagnostic notifications are dismissed
+    snap_disabled = engine.set_ha_control(
+        False, t0 + timedelta(seconds=10), make_gateway_obs(fault_active=False), obs_offline
+    )
+    assert any(isinstance(a, DismissNotification) for a in snap_disabled.actions)
