@@ -351,7 +351,11 @@ class HeatingEngine:
         Returns True when an override was created or updated.
         """
         _ensure_aware(now)
-        if not self.ha_control or not self.gateway.central_thermostat_entity_id:
+        if (
+            not self.ha_control
+            or self.simulation_mode
+            or not self.gateway.central_thermostat_entity_id
+        ):
             return False
         if not obs.central_available:
             return False

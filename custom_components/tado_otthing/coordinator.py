@@ -436,7 +436,24 @@ class TadoOTthingCoordinator:
 
         # Check if this is a user-adjustable thermostat/TRV outside the echo grace window.
         if entity_id == self.engine.gateway.central_thermostat_entity_id:
-            if not self._in_echo_grace(entity_id, now):
+            new_state: State | None = event.data.get("new_state")
+            old_state: State | None = event.data.get("old_state")
+            old_valid = old_state is not None and old_state.state not in (
+                STATE_UNAVAILABLE,
+                STATE_UNKNOWN,
+            )
+            new_valid = new_state is not None and new_state.state not in (
+                STATE_UNAVAILABLE,
+                STATE_UNKNOWN,
+            )
+            mode_changed = old_valid and new_valid and old_state.state != new_state.state
+            target_changed = (
+                old_valid
+                and new_valid
+                and old_state.attributes.get("temperature")
+                != new_state.attributes.get("temperature")
+            )
+            if (mode_changed or target_changed) and not self._in_echo_grace(entity_id, now):
                 self._schedule_knob_debounce(entity_id, self._on_central_debounce)
             return
 

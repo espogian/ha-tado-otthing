@@ -251,3 +251,31 @@ def test_live_mode_trv_heat_echo_grace_prevents_false_user_off(
     snap_user_off = live_engine.evaluate(t0 + timedelta(seconds=30), make_gateway_obs(), obs_off)
     assert snap_user_off.rooms["room_b"].trv_off_by_user is True
     assert snap_user_off.rooms["room_b"].heat_demand is False
+
+
+def test_simulation_mode_ignores_unsynced_central_thermostat_changes(
+    live_engine: HeatingEngine,
+) -> None:
+    live_engine.simulation_mode = True
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    room_obs = {rid: make_room_obs(now) for rid in live_engine.rooms}
+
+    # Simulated evaluate updates last_sent_central_mode="heat" without writing to hardware
+    snap = live_engine.evaluate(
+        now, make_gateway_obs(central_hvac_mode="off", central_target_temp=21.0), room_obs
+    )
+    assert snap.actions == []
+    assert live_engine.last_sent_central_mode == "heat"
+
+    # Physical thermostat remaining OFF or reporting a different temp must NOT create an override
+    changed_off = live_engine.handle_central_thermostat_change(
+        make_gateway_obs(central_hvac_mode="off", central_target_temp=21.0), now
+    )
+    assert changed_off is False
+    assert live_engine.general_override is None
+
+    changed_temp = live_engine.handle_central_thermostat_change(
+        make_gateway_obs(central_hvac_mode="heat", central_target_temp=22.0), now
+    )
+    assert changed_temp is False
+    assert live_engine.general_override is None
