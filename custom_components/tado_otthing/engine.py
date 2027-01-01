@@ -119,6 +119,8 @@ class HeatingEngine:
             room_id: None for room_id in self.rooms
         }
         self._suppress_trv_write_once: set[str] = set()
+        self._last_sensor_fallback: dict[str, bool] = {room_id: False for room_id in self.rooms}
+        self._deferred_boot_fallback: set[str] = set()
 
         # Optional central thermostat state
         self.last_sent_central_temp: float | None = None
@@ -639,6 +641,19 @@ class HeatingEngine:
             if room_temp is not None:
                 valid_room_temps.append(room_temp)
 
+            prev_fallback = self._last_sensor_fallback.get(room_id, False)
+            self._last_sensor_fallback[room_id] = sensor_fallback
+
+            defer_boot_fallback = in_startup_grace and sensor_fallback
+            if defer_boot_fallback:
+                self._deferred_boot_fallback.add(room_id)
+                self._has_pending_startup_alert = True
+                fallback_changed = False
+            else:
+                was_deferred = room_id in self._deferred_boot_fallback
+                self._deferred_boot_fallback.discard(room_id)
+                fallback_changed = was_deferred or (sensor_fallback != prev_fallback)
+
             self._evaluate_sensor_fallback_notification(
                 room_cfg,
                 sensor_fallback,
@@ -651,15 +666,21 @@ class HeatingEngine:
 
             # Evaluate room heat demand hysteresis before TRV rounding so an active
             # heat request never rounds down below the TRV's own local reading.
+            # During startup grace, defer fallback demand latching until the external
+            # sensor reports or the grace window expires.
             prev_demand = self.room_demand.get(room_id, False)
-            demand = self._update_room_demand(
-                room_id=room_id,
-                obs=obs,
-                eff_mode=eff_mode,
-                eff_target=eff_target,
-                room_temp=room_temp,
-                trv_off_by_user=trv_off_by_user,
-            )
+            if defer_boot_fallback:
+                self.room_demand[room_id] = False
+                demand = False
+            else:
+                demand = self._update_room_demand(
+                    room_id=room_id,
+                    obs=obs,
+                    eff_mode=eff_mode,
+                    eff_target=eff_target,
+                    room_temp=room_temp,
+                    trv_off_by_user=trv_off_by_user,
+                )
             demand_changed = demand != prev_demand
 
             # Compute local TRV compensation.
@@ -690,14 +711,17 @@ class HeatingEngine:
             suppress_write = room_id in self._suppress_trv_write_once
             self._suppress_trv_write_once.discard(room_id)
 
-            # Emit TRV sync writes only when due (or on demand transitions).
+            # Emit TRV sync writes only when due (or on demand / fallback transitions).
             if (
                 self.ha_control
                 and obs.trv_available
                 and (
                     force_compensation
                     or room_id in reenable_set
-                    or (not suppress_write and (comp_due or target_changed or demand_changed))
+                    or (
+                        not suppress_write
+                        and (comp_due or target_changed or demand_changed or fallback_changed)
+                    )
                 )
             ):
                 if eff_mode == ScheduleMode.OFF:
@@ -714,7 +738,7 @@ class HeatingEngine:
                         self.trv_turned_off_by_ha[room_id] = True
                         self._pending_trv_heat_until[room_id] = None
                         self._pending_trv_write_until[room_id] = None
-                elif not trv_off_by_user and comp_setpoint is not None:
+                elif not trv_off_by_user and not defer_boot_fallback and comp_setpoint is not None:
                     needs_mode_on = effective_trv_mode == "off"
                     needs_temp_from_sent = (
                         prev_sent is None
@@ -871,6 +895,7 @@ class HeatingEngine:
         self.last_sent_central_mode = None
         self.last_compensation_at = None
         self._suppress_trv_write_once.clear()
+        self._deferred_boot_fallback.clear()
 
     def _clear_ch_and_waiting_timers(self) -> None:
         self.ch_enabled = False

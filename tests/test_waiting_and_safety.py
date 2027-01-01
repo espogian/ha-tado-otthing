@@ -156,6 +156,65 @@ def test_startup_grace_suppresses_transient_boot_notifications_and_alerts_if_per
     assert "Room A" in notifs[0].message
 
 
+def test_startup_grace_defers_fallback_demand_latch_and_trv_write(
+    live_engine: HeatingEngine,
+) -> None:
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    live_engine.mark_started(t0)
+    # Persisted last_sent_trv before restart was 18.0 (bias -0.8 for 18.9 room / 18.1 TRV)
+    live_engine.last_sent_trv["room_b"] = 18.0
+    live_engine.last_sent_trv_mode["room_b"] = "heat"
+    live_engine.last_sent_trv["room_a"] = 18.0
+    live_engine.last_sent_trv_mode["room_a"] = "heat"
+
+    # At boot, both room_a and room_b external sensors are temporarily unavailable while
+    # TRVs read 18.1 (< 19.0 - 0.3). Neither room must latch heat_demand or write bias=0 yet.
+    obs_boot = {
+        rid: make_room_obs(
+            t0,
+            room_temp=19.2,
+            trv_temp=18.1 if rid in ("room_a", "room_b") else 19.2,
+            trv_target=18.0 if rid in ("room_a", "room_b") else 19.0,
+            sensor_available=rid not in ("room_a", "room_b"),
+        )
+        for rid in live_engine.rooms
+    }
+    snap_boot = live_engine.evaluate(t0, make_gateway_obs(), obs_boot)
+    assert snap_boot.rooms["room_b"].sensor_fallback is True
+    assert snap_boot.rooms["room_b"].heat_demand is False
+    assert snap_boot.rooms["room_a"].heat_demand is False
+    assert not any(
+        isinstance(a, SetTrvState) and a.room_id in ("room_a", "room_b") for a in snap_boot.actions
+    )
+
+    # At +40s, room_b sensor arrives at 18.9 (inside 0.3 hysteresis band): stays Idle, no TRV write.
+    obs_rec = {
+        **obs_boot,
+        "room_b": make_room_obs(
+            t0 + timedelta(seconds=40),
+            room_temp=18.9,
+            trv_temp=18.1,
+            trv_target=18.0,
+            sensor_available=True,
+        ),
+    }
+    snap_rec = live_engine.evaluate(t0 + timedelta(seconds=40), make_gateway_obs(), obs_rec)
+    assert snap_rec.rooms["room_b"].sensor_fallback is False
+    assert snap_rec.rooms["room_b"].heat_demand is False
+    assert snap_rec.rooms["room_b"].compensated_setpoint == 18.0
+    assert not any(isinstance(a, SetTrvState) and a.room_id == "room_b" for a in snap_rec.actions)
+
+    # At +60s, grace ends: room_a is STILL offline -> now genuinely enters fallback, latches
+    # demand from TRV 18.1, and syncs TRV to 19.0 (bias=0).
+    snap_after = live_engine.evaluate(t0 + timedelta(seconds=60), make_gateway_obs(), obs_rec)
+    assert snap_after.rooms["room_a"].sensor_fallback is True
+    assert snap_after.rooms["room_a"].heat_demand is True
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 19.0
+        for a in snap_after.actions
+    )
+
+
 def test_ha_control_off_suppresses_and_dismisses_notifications() -> None:
     params = RuntimeParams(schedule=default_two_slot_schedule())
     engine = HeatingEngine(make_gateway(), make_rooms(), params)
