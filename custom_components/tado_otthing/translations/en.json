@@ -153,7 +153,7 @@
           "knob_debounce_s": "Knob debounce delay (s)",
           "ch_on_delay_s": "CH start delay (s)",
           "ch_off_delay_s": "CH stop delay (s)",
-          "sensor_stale_timeout_s": "Sensor stale timeout (s)",
+          "sensor_stale_timeout_s": "Sensor stale timeout (s, 0 = disabled)",
           "ch_enable_hvac_mode": "OTthing HVAC mode when CH is enabled"
         }
       }

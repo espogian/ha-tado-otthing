@@ -18,6 +18,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
@@ -71,6 +72,7 @@ from .const import (
     DEFAULT_WAITING_ALERT_MINUTES,
     DEFAULT_WRITE_DEADBAND,
     DEFAULT_WRITE_ECHO_GRACE_S,
+    DOMAIN,
     PRESET_WEEKDAY_WEEKEND,
 )
 from .engine import HeatingEngine
@@ -99,6 +101,13 @@ from .store import TadoOTthingStore
 
 _LOGGER = logging.getLogger(__name__)
 CLIMATE_WRITE_TIMEOUT_S = 15.0
+_HEARTBEAT_DOMAINS = frozenset({"sensor", "binary_sensor"})
+
+
+def _state_last_reported(state: State | None) -> datetime | None:
+    if state is None:
+        return None
+    return getattr(state, "last_reported", None) or state.last_updated
 
 
 def _parse_float(value: Any) -> float | None:
@@ -446,11 +455,11 @@ class TadoOTthingCoordinator:
                 if room_cfg.sensor_entity_id
                 else None
             )
-            last_reported: datetime | None = None
-            if sensor_state is not None:
-                last_reported = (
-                    getattr(sensor_state, "last_reported", None) or sensor_state.last_updated
-                )
+            last_reported = (
+                self._resolve_sensor_last_reported(room_cfg.sensor_entity_id, sensor_state)
+                if room_cfg.sensor_entity_id
+                else None
+            )
             room_obs[room_id] = RoomObservation(
                 trv_available=_is_available(trv_state),
                 trv_hvac_mode=trv_state.state if _is_available(trv_state) and trv_state else None,
@@ -474,6 +483,55 @@ class TadoOTthingCoordinator:
             )
 
         return gateway_obs, room_obs
+
+    def _resolve_sensor_last_reported(
+        self,
+        entity_id: str,
+        sensor_state: State | None,
+    ) -> datetime | None:
+        """Return the freshest report timestamp across the sensor and its physical device."""
+        latest = _state_last_reported(sensor_state)
+        if sensor_state is None or not _is_available(sensor_state):
+            return latest
+
+        seed_entities: list[str] = [entity_id]
+        raw_members = sensor_state.attributes.get("entity_id")
+        if isinstance(raw_members, str):
+            seed_entities.append(raw_members)
+        elif isinstance(raw_members, (list, tuple, set)):
+            seed_entities.extend(m for m in raw_members if isinstance(m, str))
+
+        for member_id in seed_entities[1:]:
+            member_state = self.hass.states.get(member_id)
+            if _is_available(member_state):
+                member_ts = _state_last_reported(member_state)
+                if member_ts is not None and (latest is None or member_ts > latest):
+                    latest = member_ts
+
+        entity_registry = er.async_get(self.hass)
+        device_ids: set[str] = set()
+        for seed_id in seed_entities:
+            reg_entry = entity_registry.async_get(seed_id)
+            if reg_entry is not None and reg_entry.device_id:
+                device_ids.add(reg_entry.device_id)
+
+        for device_id in device_ids:
+            for sibling in er.async_entries_for_device(entity_registry, device_id):
+                if (
+                    sibling.disabled
+                    or sibling.platform == DOMAIN
+                    or sibling.domain not in _HEARTBEAT_DOMAINS
+                    or sibling.entity_id == entity_id
+                ):
+                    continue
+                sibling_state = self.hass.states.get(sibling.entity_id)
+                if not _is_available(sibling_state):
+                    continue
+                sibling_ts = _state_last_reported(sibling_state)
+                if sibling_ts is not None and (latest is None or sibling_ts > latest):
+                    latest = sibling_ts
+
+        return latest
 
     @callback
     def _handle_state_change(self, event: Event) -> None:

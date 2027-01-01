@@ -55,6 +55,16 @@ def _ensure_aware(dt: datetime) -> datetime:
     return dt
 
 
+def _format_stale_age(elapsed_s: float) -> str:
+    minutes = max(1, int(elapsed_s // 60))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, rem_minutes = divmod(minutes, 60)
+    if rem_minutes == 0:
+        return f"{hours} h"
+    return f"{hours} h {rem_minutes} min"
+
+
 class HeatingEngine:
     """Stateful, deterministic heating controller without Home Assistant dependencies."""
 
@@ -613,13 +623,18 @@ class HeatingEngine:
             )
 
             # Determine reference temperature and sensor fallback state.
-            room_temp, sensor_fallback = self._resolve_room_temperature(room_cfg, obs, now)
+            room_temp, sensor_fallback, fallback_reason = self._resolve_room_temperature(
+                room_cfg, obs, now
+            )
             if room_temp is not None:
                 valid_room_temps.append(room_temp)
 
             self._evaluate_sensor_fallback_notification(
                 room_cfg,
                 sensor_fallback,
+                fallback_reason,
+                obs,
+                now,
                 non_write_actions,
                 in_startup_grace=in_startup_grace,
             )
@@ -999,21 +1014,24 @@ class HeatingEngine:
         room_cfg: RoomConfig,
         obs: RoomObservation,
         now: datetime,
-    ) -> tuple[float | None, bool]:
+    ) -> tuple[float | None, bool, str | None]:
         if room_cfg.sensor_entity_id is None:
             # No external sensor configured for this room: use TRV reading without fallback alarm.
-            return obs.trv_current_temp, False
+            return obs.trv_current_temp, False, None
+
+        if not obs.sensor_available or obs.sensor_temp is None:
+            return obs.trv_current_temp, True, "unavailable"
 
         sensor_stale = (
-            obs.sensor_last_reported is not None
+            self.tuning.sensor_stale_timeout_s > 0
+            and obs.sensor_last_reported is not None
             and (now - obs.sensor_last_reported).total_seconds()
             > self.tuning.sensor_stale_timeout_s
         )
-        if obs.sensor_available and obs.sensor_temp is not None and not sensor_stale:
-            return obs.sensor_temp, False
+        if sensor_stale:
+            return obs.trv_current_temp, True, "stale"
 
-        # Fallback to TRV temperature with zero compensation bias.
-        return obs.trv_current_temp, True
+        return obs.sensor_temp, False, None
 
     def _update_room_demand(
         self,
@@ -1277,6 +1295,9 @@ class HeatingEngine:
         self,
         room_cfg: RoomConfig,
         sensor_fallback: bool,
+        fallback_reason: str | None,
+        obs: RoomObservation,
+        now: datetime,
         actions: list[EngineAction],
         *,
         in_startup_grace: bool = False,
@@ -1306,10 +1327,17 @@ class HeatingEngine:
                 return
             if not was_notified:
                 self.sensor_fallback_notified[room_cfg.room_id] = True
-                message = (
-                    f"External sensor for '{room_cfg.name}' is unavailable or stale. "
-                    "Using TRV temperature with zero compensation bias."
-                )
+                if fallback_reason == "stale" and obs.sensor_last_reported is not None:
+                    age = _format_stale_age((now - obs.sensor_last_reported).total_seconds())
+                    message = (
+                        f"External sensor for '{room_cfg.name}' has not reported for {age} "
+                        "(stale). Using TRV temperature with zero compensation bias."
+                    )
+                else:
+                    message = (
+                        f"External sensor for '{room_cfg.name}' is unavailable. "
+                        "Using TRV temperature with zero compensation bias."
+                    )
                 actions.append(
                     ShowNotification(
                         notification_id=notif_id,
@@ -1325,6 +1353,7 @@ class HeatingEngine:
                             "room_name": room_cfg.name,
                             "sensor_entity_id": room_cfg.sensor_entity_id,
                             "active": True,
+                            "reason": fallback_reason or "unavailable",
                         },
                     )
                 )

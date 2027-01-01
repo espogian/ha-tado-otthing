@@ -841,8 +841,8 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                     default=raw.get("sensor_stale_timeout_s", DEFAULT_SENSOR_STALE_TIMEOUT_S),
                 ): NumberSelector(
                     NumberSelectorConfig(
-                        min=300,
-                        max=14400,
+                        min=0,
+                        max=86400,
                         step=60,
                         unit_of_measurement="s",
                         mode=NumberSelectorMode.BOX,

@@ -137,7 +137,7 @@ class TuningConfig:
     demand_off_delta: float = 0.0
     ch_on_delay_s: int = 120
     ch_off_delay_s: int = 120
-    sensor_stale_timeout_s: int = 3600
+    sensor_stale_timeout_s: int = 14400
     startup_grace_s: int = 60
     ch_enable_hvac_mode: str = "auto"
 
