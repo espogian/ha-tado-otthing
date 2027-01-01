@@ -35,17 +35,110 @@ def test_compensation_clamping_rounding_and_deadband(live_engine: HeatingEngine)
     assert snap.rooms["room_b"].compensated_setpoint == 17.0
     assert snap.rooms["room_c"].compensated_setpoint == 20.5
 
-    # Small drift keeps C_i identical -> deadband suppresses redundant TRV write
+    # Small drift keeps C_i identical while TRV reflects 20.5 -> deadband suppresses write
     snap2 = live_engine.evaluate(
         now + timedelta(minutes=15),
         make_gateway_obs(),
         {
             **room_obs,
-            "room_c": make_room_obs(now + timedelta(minutes=15), room_temp=19.0, trv_temp=20.4),
+            "room_c": make_room_obs(
+                now + timedelta(minutes=15),
+                room_temp=19.0,
+                trv_temp=20.4,
+                trv_target=20.5,
+            ),
         },
         force_compensation=True,
     )
     assert not any(isinstance(a, SetTrvState) and a.room_id == "room_c" for a in snap2.actions)
+
+
+def test_live_reconciliation_retries_lost_trv_command_with_guards(
+    live_engine: HeatingEngine,
+) -> None:
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    room_obs = {
+        rid: make_room_obs(t0, room_temp=19.0, trv_temp=20.3 if rid == "room_c" else 19.0)
+        for rid in live_engine.rooms
+    }
+
+    # Initial compensation writes 20.5 to room_c
+    snap0 = live_engine.evaluate(t0, make_gateway_obs(), room_obs, force_compensation=True)
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_c" and a.temperature == 20.5
+        for a in snap0.actions
+    )
+
+    # Inside write_echo_grace_s (3s): TRV still reports 19.0 -> do NOT spam a duplicate write
+    t_echo = t0 + timedelta(seconds=3)
+    obs_lost = {
+        **room_obs,
+        "room_c": make_room_obs(t_echo, room_temp=19.0, trv_temp=20.3, trv_target=19.0),
+    }
+    snap_echo = live_engine.evaluate(t_echo, make_gateway_obs(), obs_lost, force_compensation=True)
+    assert not any(isinstance(a, SetTrvState) and a.room_id == "room_c" for a in snap_echo.actions)
+
+    # At +15 min with pending knob debounce (skip_reconcile_rooms): do NOT overwrite user knob
+    t_tick = t0 + timedelta(minutes=15)
+    obs_knob = {
+        **room_obs,
+        "room_c": make_room_obs(t_tick, room_temp=19.0, trv_temp=20.3, trv_target=22.0),
+    }
+    snap_skip = live_engine.evaluate(
+        t_tick,
+        make_gateway_obs(),
+        obs_knob,
+        force_compensation=True,
+        skip_reconcile_rooms={"room_c"},
+    )
+    assert not any(isinstance(a, SetTrvState) and a.room_id == "room_c" for a in snap_skip.actions)
+
+    # At +15 min without pending knob debounce and TRV still stuck at 19.0 -> auto-retry 20.5
+    obs_stuck = {
+        **room_obs,
+        "room_c": make_room_obs(t_tick, room_temp=19.0, trv_temp=20.3, trv_target=19.0),
+    }
+    snap_retry = live_engine.evaluate(
+        t_tick, make_gateway_obs(), obs_stuck, force_compensation=True
+    )
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_c" and a.temperature == 20.5
+        for a in snap_retry.actions
+    )
+
+
+def test_simulation_mode_does_not_reconcile_against_physical_trv_target(
+    live_engine: HeatingEngine,
+) -> None:
+    live_engine.simulation_mode = True
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    obs = {
+        rid: make_room_obs(
+            t0, room_temp=19.0, trv_temp=20.3 if rid == "room_c" else 19.0, trv_target=19.0
+        )
+        for rid in live_engine.rooms
+    }
+
+    snap0 = live_engine.evaluate(t0, make_gateway_obs(), obs, force_compensation=True)
+    assert snap0.actions == []
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_c" and a.temperature == 20.5
+        for a in snap0.simulated_actions
+    )
+
+    # 15 min later, physical TRV is still 19.0 in dry-run -> deadband must suppress repeat write
+    t1 = t0 + timedelta(minutes=15)
+    obs1 = {
+        rid: make_room_obs(
+            t1, room_temp=19.0, trv_temp=20.3 if rid == "room_c" else 19.0, trv_target=19.0
+        )
+        for rid in live_engine.rooms
+    }
+    snap1 = live_engine.evaluate(t1, make_gateway_obs(), obs1, force_compensation=True)
+    assert snap1.actions == []
+    assert not any(
+        isinstance(a, SetTrvState) and a.room_id == "room_c" for a in snap1.simulated_actions
+    )
 
 
 def test_sensor_unavailable_and_stale_fallback_and_recovery(live_engine: HeatingEngine) -> None:

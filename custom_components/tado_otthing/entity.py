@@ -54,10 +54,17 @@ class TadoOTthingRoomEntity(TadoOTthingBaseEntity):
     @property
     def device_info(self) -> DeviceInfo:
         """Return device info for the room sub-device."""
+        if self.coordinator.controller_device_id is not None:
+            return DeviceInfo(
+                identifiers={(DOMAIN, f"{self.coordinator.entry_id}_{self._room_id}")},
+                name=self._room_name,
+                manufacturer="ha-tado-otthing",
+                model="Room Zone",
+                via_device_id=self.coordinator.controller_device_id,
+            )
         return DeviceInfo(
             identifiers={(DOMAIN, f"{self.coordinator.entry_id}_{self._room_id}")},
             name=self._room_name,
             manufacturer="ha-tado-otthing",
             model="Room Zone",
-            via_device=(DOMAIN, self.coordinator.entry_id),
         )

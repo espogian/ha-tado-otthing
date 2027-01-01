@@ -29,12 +29,12 @@ custom_components/tado_otthing/
 ## Pure-Python Core vs Thin HA Wrapper
 
 - **`models.py`, `schedule.py`, `engine.py`, `const.py`** contain zero `homeassistant` imports. All timestamps are injected explicitly (`now: datetime`, timezone-aware) and all device commands are returned as declarative action dataclasses (`SetTrvState`, `SetCentralThermostatState`, `SetChMode`, `SetBypass`, `ShowNotification`, `DismissNotification`, `EmitEvent`).
-- **`coordinator.py`** subscribes to state changes, applies per-device debounce (`knob_debounce_s`) and echo suppression (`write_echo_grace_s`), schedules exact `async_call_later` deadlines for schedule transitions and `t_on`/`t_off`/waiting timers, detects stale sensors via `state.last_reported`, persists state via `Store`, and enforces the Safety Gate before calling any Home Assistant service.
+- **`coordinator.py`** subscribes to state changes, applies per-device debounce (`knob_debounce_s`) and echo suppression (`write_echo_grace_s`), schedules exact `async_call_later` deadlines for schedule transitions and `t_on`/`t_off`/waiting timers, detects stale sensors via `state.last_reported`, persists state via `Store`, and enforces the Safety Gate before calling any Home Assistant service (skipping redundant `set_hvac_mode` calls and applying mode/temperature updates sequentially per climate device to avoid Matter/Thread races).
 
 ## Device Hierarchy
 
 - **Controller Device:** Central `climate`, `HA control` and `Simulation mode` switches, watt threshold and alert delay numbers, global `Resume schedule` button, power/status/schedule/target/waiting sensors, CH consent and waiting alert binary sensors.
-- **Room Sub-Devices (`via_device`):** One sub-device per configured room so each can be assigned to its own Home Assistant Area. Exposes a virtual `climate` entity (showing real room temperature and logical target), comfort offset number, room `Resume schedule` button, heat demand binary sensor, and diagnostic compensation bias / sensor fallback entities.
+- **Room Sub-Devices (`via_device_id`):** One sub-device per configured room linked to the controller's Device Registry ID so each can be assigned to its own Home Assistant Area. Exposes a virtual `climate` entity (showing real room temperature and logical target), comfort offset number, room `Resume schedule` button, heat demand binary sensor, and diagnostic compensation bias / sensor fallback entities.
 
 ## Local Development & Testing
 

@@ -38,7 +38,7 @@ class CentralHeatingClimate(TadoOTthingControllerEntity, ClimateEntity):
     """Virtual climate entity representing the global house target and schedule."""
 
     _attr_name = "Heating"
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes: ClassVar[list[HVACMode]] = [HVACMode.OFF, HVACMode.HEAT]
     _attr_preset_modes: ClassVar[list[str]] = [CLIMATE_PRESET_SCHEDULE, CLIMATE_PRESET_OVERRIDE]
     _attr_target_temperature_step = 0.5
@@ -76,12 +76,12 @@ class CentralHeatingClimate(TadoOTthingControllerEntity, ClimateEntity):
         return HVACAction.IDLE
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         snap = self.coordinator.last_snapshot
         return snap.average_temperature if snap else None
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         snap = self.coordinator.last_snapshot
         return snap.general_target if snap else None
 
@@ -134,7 +134,7 @@ class RoomHeatingClimate(TadoOTthingRoomEntity, ClimateEntity):
     """Virtual climate entity exposing real room temperature and logical target."""
 
     _attr_name = "Thermostat"
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes: ClassVar[list[HVACMode]] = [HVACMode.OFF, HVACMode.HEAT]
     _attr_preset_modes: ClassVar[list[str]] = [CLIMATE_PRESET_SCHEDULE, CLIMATE_PRESET_OVERRIDE]
     _attr_target_temperature_step = 0.5
@@ -176,12 +176,12 @@ class RoomHeatingClimate(TadoOTthingRoomEntity, ClimateEntity):
         return HVACAction.IDLE
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         room = self._room_snap()
         return room.room_temp if room else None
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         room = self._room_snap()
         return room.target_temp if room else None
 

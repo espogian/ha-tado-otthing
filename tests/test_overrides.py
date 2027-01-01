@@ -279,3 +279,22 @@ def test_simulation_mode_ignores_unsynced_central_thermostat_changes(
     )
     assert changed_temp is False
     assert live_engine.general_override is None
+
+
+def test_simulation_mode_ignores_unsynced_trv_knob_changes(
+    live_engine: HeatingEngine,
+) -> None:
+    live_engine.simulation_mode = True
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    room_obs = {rid: make_room_obs(now, room_temp=19.0, trv_temp=21.0) for rid in live_engine.rooms}
+
+    live_engine.evaluate(now, make_gateway_obs(), room_obs, force_compensation=True)
+    assert live_engine.last_sent_trv["room_a"] == 21.0
+
+    changed = live_engine.handle_trv_knob_change(
+        "room_a",
+        make_room_obs(now, room_temp=19.0, trv_temp=21.0, trv_target=19.0),
+        now,
+    )
+    assert changed is False
+    assert "room_a" not in live_engine.room_overrides

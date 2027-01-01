@@ -85,6 +85,9 @@ class HeatingEngine:
         self._pending_trv_heat_until: dict[str, datetime | None] = {
             room_id: None for room_id in self.rooms
         }
+        self._pending_trv_write_until: dict[str, datetime | None] = {
+            room_id: None for room_id in self.rooms
+        }
         self._last_room_target: dict[str, tuple[ScheduleMode, float | None] | None] = {
             room_id: None for room_id in self.rooms
         }
@@ -396,7 +399,7 @@ class HeatingEngine:
         writing back to the TRV so the physical display stays where the user turned it.
         """
         _ensure_aware(now)
-        if not self.ha_control or room_id not in self.rooms:
+        if not self.ha_control or self.simulation_mode or room_id not in self.rooms:
             return False
         if not obs.trv_available or obs.trv_hvac_mode != "heat" or obs.trv_target_temp is None:
             return False
@@ -460,6 +463,7 @@ class HeatingEngine:
         *,
         force_compensation: bool = False,
         reenable_off_trv_rooms: set[str] | None = None,
+        skip_reconcile_rooms: set[str] | None = None,
     ) -> EngineSnapshot:
         """Run one full control cycle and return the resulting snapshot and actions."""
         _ensure_aware(now)
@@ -468,6 +472,7 @@ class HeatingEngine:
         in_startup_grace = (now - self.started_at).total_seconds() < self.tuning.startup_grace_s
         self._has_pending_startup_alert = False
         reenable_set = reenable_off_trv_rooms or set()
+        skip_reconcile = skip_reconcile_rooms or set()
         sched = evaluate_schedule(self.params.schedule, now)
 
         # Expire overrides when their scheduled transition passes (or slot changes).
@@ -511,6 +516,16 @@ class HeatingEngine:
                 self._pending_trv_heat_until[room_id] = None
             pending_until = self._pending_trv_heat_until.get(room_id)
             in_heat_echo_grace = pending_until is not None and now < pending_until
+
+            prev_sent = self.last_sent_trv.get(room_id)
+            if (
+                obs.trv_target_temp is not None
+                and prev_sent is not None
+                and abs(obs.trv_target_temp - prev_sent) < self.tuning.write_deadband
+            ):
+                self._pending_trv_write_until[room_id] = None
+            pending_write_until = self._pending_trv_write_until.get(room_id)
+            in_write_echo_grace = pending_write_until is not None and now < pending_write_until
 
             trv_off_by_user = (
                 not self.simulation_mode
@@ -581,14 +596,22 @@ class HeatingEngine:
                         self.last_sent_trv_mode[room_id] = "off"
                         self.trv_turned_off_by_ha[room_id] = True
                         self._pending_trv_heat_until[room_id] = None
+                        self._pending_trv_write_until[room_id] = None
                 elif not trv_off_by_user and comp_setpoint is not None:
-                    prev_sent = self.last_sent_trv.get(room_id)
                     needs_mode_on = effective_trv_mode == "off"
-                    needs_temp = (
+                    needs_temp_from_sent = (
                         prev_sent is None
                         or abs(comp_setpoint - prev_sent) >= self.tuning.write_deadband
                     )
-                    if needs_mode_on or needs_temp:
+                    needs_temp_from_actual = (
+                        not self.simulation_mode
+                        and comp_due
+                        and not in_write_echo_grace
+                        and room_id not in skip_reconcile
+                        and obs.trv_target_temp is not None
+                        and abs(comp_setpoint - obs.trv_target_temp) >= self.tuning.write_deadband
+                    )
+                    if needs_mode_on or needs_temp_from_sent or needs_temp_from_actual:
                         raw_write_actions.append(
                             SetTrvState(
                                 room_id=room_id,
@@ -601,6 +624,9 @@ class HeatingEngine:
                         self.last_sent_trv_mode[room_id] = "heat"
                         self.trv_turned_off_by_ha[room_id] = False
                         self._pending_trv_heat_until[room_id] = now + timedelta(
+                            seconds=self.tuning.write_echo_grace_s
+                        )
+                        self._pending_trv_write_until[room_id] = now + timedelta(
                             seconds=self.tuning.write_echo_grace_s
                         )
 
@@ -725,6 +751,7 @@ class HeatingEngine:
             self.last_sent_trv_mode[room_id] = None
             self._last_room_target[room_id] = None
             self._pending_trv_heat_until[room_id] = None
+            self._pending_trv_write_until[room_id] = None
         self.last_sent_central_temp = None
         self.last_sent_central_mode = None
         self.last_compensation_at = None

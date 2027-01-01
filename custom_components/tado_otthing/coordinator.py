@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import deque
 from collections.abc import Callable
@@ -88,6 +89,7 @@ from .schedule import default_two_slot_schedule, validate_schedule, weekday_week
 from .store import TadoOTthingStore
 
 _LOGGER = logging.getLogger(__name__)
+CLIMATE_WRITE_TIMEOUT_S = 15.0
 
 
 def _parse_float(value: Any) -> float | None:
@@ -197,6 +199,7 @@ class TadoOTthingCoordinator:
 
         self.last_snapshot: EngineSnapshot | None = None
         self.last_simulated_actions: deque[str] = deque(maxlen=20)
+        self.controller_device_id: str | None = None
 
         self._listeners: list[Callable[[], None]] = []
         self._unsub_state: Callable[[], None] | None = None
@@ -461,16 +464,24 @@ class TadoOTthingCoordinator:
             if entity_id == room_cfg.trv_entity_id:
                 new_state: State | None = event.data.get("new_state")
                 old_state: State | None = event.data.get("old_state")
+                old_valid = old_state is not None and old_state.state not in (
+                    STATE_UNAVAILABLE,
+                    STATE_UNKNOWN,
+                )
+                new_valid = new_state is not None and new_state.state not in (
+                    STATE_UNAVAILABLE,
+                    STATE_UNKNOWN,
+                )
                 target_changed = (
-                    old_state is None
-                    or new_state is None
-                    or old_state.attributes.get("temperature")
+                    old_valid
+                    and new_valid
+                    and old_state.attributes.get("temperature")
                     != new_state.attributes.get("temperature")
                 )
                 if target_changed and not self._in_echo_grace(entity_id, now):
                     self._schedule_knob_debounce(
                         entity_id,
-                        lambda _now, rid=room_id: self._on_trv_debounce(rid),
+                        self._make_trv_debounce_callback(room_id),
                     )
                 self.hass.async_create_task(self.async_evaluate())
                 return
@@ -505,6 +516,13 @@ class TadoOTthingCoordinator:
         gateway_obs, _ = self._read_observations()
         if self.engine.handle_central_thermostat_change(gateway_obs, now):
             self.hass.async_create_task(self.async_evaluate(save=True, force_compensation=True))
+
+    def _make_trv_debounce_callback(self, room_id: str) -> Callable[[datetime], None]:
+        @callback
+        def _trigger(_now: datetime) -> None:
+            self._on_trv_debounce(room_id)
+
+        return _trigger
 
     @callback
     def _on_trv_debounce(self, room_id: str) -> None:
@@ -545,12 +563,18 @@ class TadoOTthingCoordinator:
         """Run one engine evaluation cycle, execute allowed actions, and update entities."""
         now = dt_util.now()
         gateway_obs, room_obs = self._read_observations()
+        skip_reconcile_rooms = {
+            room_id
+            for room_id, room_cfg in self.engine.rooms.items()
+            if room_cfg.trv_entity_id in self._unsub_knob_timers
+        }
         snapshot = self.engine.evaluate(
             now,
             gateway_obs,
             room_obs,
             force_compensation=force_compensation,
             reenable_off_trv_rooms=reenable_off_trv_rooms,
+            skip_reconcile_rooms=skip_reconcile_rooms,
         )
         await self._apply_snapshot(snapshot, now, save=save)
         return snapshot
@@ -569,11 +593,49 @@ class TadoOTthingCoordinator:
             await self._async_save_store()
         self._notify_listeners()
 
+    async def _async_apply_climate_state(
+        self,
+        entity_id: str,
+        hvac_mode: str,
+        temperature: float | None,
+    ) -> None:
+        """Apply climate mode and temperature sequentially to avoid Matter/Thread races."""
+        current_state = self.hass.states.get(entity_id)
+        already_in_mode = current_state is not None and current_state.state == hvac_mode
+
+        self._last_ha_write_at[entity_id] = dt_util.now()
+        try:
+            async with asyncio.timeout(CLIMATE_WRITE_TIMEOUT_S):
+                if not already_in_mode:
+                    await self.hass.services.async_call(
+                        "climate",
+                        "set_hvac_mode",
+                        {"entity_id": entity_id, "hvac_mode": hvac_mode},
+                        blocking=True,
+                    )
+                if hvac_mode != "off" and temperature is not None:
+                    await self.hass.services.async_call(
+                        "climate",
+                        "set_temperature",
+                        {"entity_id": entity_id, "temperature": temperature},
+                        blocking=True,
+                    )
+        except Exception as err:
+            _LOGGER.warning(
+                "Failed to update climate %s (mode=%s, temperature=%s): %s",
+                entity_id,
+                hvac_mode,
+                temperature,
+                err,
+            )
+        finally:
+            self._last_ha_write_at[entity_id] = dt_util.now()
+
     async def _async_execute_actions(
         self,
         actions: list[EngineAction],
         simulated_actions: list[EngineAction],
-        now: datetime,
+        _now: datetime,
     ) -> None:
         for sim in simulated_actions:
             summary = f"[DRY-RUN] {sim!r}"
@@ -581,44 +643,12 @@ class TadoOTthingCoordinator:
             _LOGGER.info("%s", summary)
 
         for action in actions:
-            if isinstance(action, SetTrvState):
-                self._last_ha_write_at[action.entity_id] = now
-                if action.hvac_mode == "off":
-                    await self.hass.services.async_call(
-                        "climate",
-                        "set_hvac_mode",
-                        {"entity_id": action.entity_id, "hvac_mode": "off"},
-                        blocking=False,
-                    )
-                else:
-                    await self.hass.services.async_call(
-                        "climate",
-                        "set_hvac_mode",
-                        {"entity_id": action.entity_id, "hvac_mode": action.hvac_mode},
-                        blocking=False,
-                    )
-                    if action.temperature is not None:
-                        await self.hass.services.async_call(
-                            "climate",
-                            "set_temperature",
-                            {"entity_id": action.entity_id, "temperature": action.temperature},
-                            blocking=False,
-                        )
-            elif isinstance(action, SetCentralThermostatState):
-                self._last_ha_write_at[action.entity_id] = now
-                await self.hass.services.async_call(
-                    "climate",
-                    "set_hvac_mode",
-                    {"entity_id": action.entity_id, "hvac_mode": action.hvac_mode},
-                    blocking=False,
+            if isinstance(action, (SetTrvState, SetCentralThermostatState)):
+                await self._async_apply_climate_state(
+                    action.entity_id,
+                    action.hvac_mode,
+                    action.temperature,
                 )
-                if action.hvac_mode != "off" and action.temperature is not None:
-                    await self.hass.services.async_call(
-                        "climate",
-                        "set_temperature",
-                        {"entity_id": action.entity_id, "temperature": action.temperature},
-                        blocking=False,
-                    )
             elif isinstance(action, SetChMode):
                 await self.hass.services.async_call(
                     "climate",

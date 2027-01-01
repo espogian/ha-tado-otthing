@@ -25,11 +25,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Tado OTthing Heating Controller from a config entry."""
     from homeassistant.const import Platform
     from homeassistant.exceptions import ServiceValidationError
+    from homeassistant.helpers import device_registry as dr
 
     from .coordinator import TadoOTthingCoordinator
 
     coordinator = TadoOTthingCoordinator(hass, entry)
     await coordinator.async_start()
+
+    device_registry = dr.async_get(hass)
+    controller_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, entry.entry_id)},
+        name=coordinator.controller_name,
+        manufacturer="ha-tado-otthing",
+        model="Heating Controller",
+    )
+    coordinator.controller_device_id = controller_device.id
+
     entry.runtime_data = coordinator
 
     platforms = [Platform(p) for p in PLATFORMS]

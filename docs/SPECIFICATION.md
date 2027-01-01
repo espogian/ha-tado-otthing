@@ -47,7 +47,7 @@ B_i = clamp(V_i - S_i, -2.0, +6.0)             # V_i = TRV reading, S_i = extern
 C_i = clamp(round_0.5(T_i + B_i), 5.0, 30.0)   # Sent setpoint rounded to 0.5°C step
 ```
 
-- Writes are sent only when `last_sent` is unset, mode changes, or `|C_i - last_sent| >= 0.5°C`.
+- Writes are sent when `last_sent` is unset, mode changes, or `|C_i - last_sent| >= 0.5°C`. In live mode, periodic compensation ticks also reconcile against the observed TRV target temperature (`|C_i - trv_target| >= 0.5°C`) outside `write_echo_grace_s` and when no manual knob debounce is pending, automatically recovering from dropped Matter commands.
 - Compensation runs on target changes and periodically every `compensation_interval_s` (default `900 s`).
 - If an external sensor is unavailable or stale beyond `sensor_stale_timeout_s` (default `3600 s`), the engine falls back to `B_i = 0.0` using the TRV temperature and emits a notification and `tado_otthing_sensor_fallback` event.
 
