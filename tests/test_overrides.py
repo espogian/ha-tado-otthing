@@ -108,6 +108,34 @@ def test_trv_relative_delta_no_bounce(live_engine: HeatingEngine) -> None:
     assert trv_writes_a == []
 
 
+def test_trv_relative_delta_no_bounce_with_fractional_bias_and_demand_flip(
+    live_engine: HeatingEngine,
+) -> None:
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    # Fractional bias +3.2: while idle, round_half(22.2) = 22.0
+    room_obs = {rid: make_room_obs(now, room_temp=19.0, trv_temp=22.2) for rid in live_engine.rooms}
+    live_engine.evaluate(now, make_gateway_obs(), room_obs, force_compensation=True)
+    assert live_engine.last_sent_trv["room_a"] == 22.0
+
+    # User twists knob +1.5 (22.0 -> 23.5): target becomes 20.5, demand flips False -> True,
+    # ceil_half(20.5 + 3.2) = 24.0, yet immediate evaluate must NOT bounce the physical display.
+    assert (
+        live_engine.handle_trv_knob_change(
+            "room_a",
+            make_room_obs(now, room_temp=19.0, trv_temp=22.2, trv_target=23.5),
+            now,
+        )
+        is True
+    )
+    snap = live_engine.evaluate(
+        now,
+        make_gateway_obs(),
+        {**room_obs, "room_a": make_room_obs(now, room_temp=19.0, trv_temp=22.2, trv_target=23.5)},
+    )
+    assert snap.rooms["room_a"].heat_demand is True
+    assert not any(isinstance(a, SetTrvState) and a.room_id == "room_a" for a in snap.actions)
+
+
 def test_user_turned_off_trv_is_respected_until_resume(live_engine: HeatingEngine) -> None:
     now = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
     room_obs = {

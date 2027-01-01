@@ -149,6 +149,8 @@
       "tuning": {
         "title": "Advanced tuning",
         "data": {
+          "demand_on_delta": "Room demand ON delta (°C below target)",
+          "demand_off_delta": "Room demand OFF delta (°C below target)",
           "compensation_interval_s": "Compensation interval (s)",
           "knob_debounce_s": "Knob debounce delay (s)",
           "ch_on_delay_s": "CH start delay (s)",
@@ -162,7 +164,8 @@
       "invalid_watts": "Nominal power must be greater than zero.",
       "duplicate_room": "A room with this name already exists.",
       "duplicate_trv": "This TRV entity is already assigned to another room.",
-      "invalid_schedule": "Invalid schedule block or duplicate day/time transition."
+      "invalid_schedule": "Invalid schedule block or duplicate day/time transition.",
+      "invalid_demand_hysteresis": "Room demand ON delta must be greater than OFF delta."
     },
     "abort": {
       "room_not_found": "The selected room could not be found.",

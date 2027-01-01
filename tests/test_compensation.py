@@ -249,3 +249,48 @@ def test_room_without_external_sensor_does_not_trigger_fallback(
     assert not any(
         isinstance(a, EmitEvent) and a.event_type == EVENT_SENSOR_FALLBACK for a in snap.actions
     )
+
+
+def test_demand_aligned_trv_rounding_and_immediate_sync(live_engine: HeatingEngine) -> None:
+    live_engine.tuning = TuningConfig(demand_on_delta=0.1, demand_off_delta=0.0)
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+
+    # Idle: room_temp=18.95, target=19.0, trv_temp=18.0 -> raw=18.05 -> round_half=18.0
+    obs_idle = {
+        rid: make_room_obs(t0, room_temp=19.5, trv_temp=19.5, trv_target=19.5)
+        for rid in live_engine.rooms
+    }
+    obs_idle["room_a"] = make_room_obs(t0, room_temp=18.95, trv_temp=18.0, trv_target=18.0)
+    snap0 = live_engine.evaluate(t0, make_gateway_obs(), obs_idle, force_compensation=True)
+    assert snap0.rooms["room_a"].heat_demand is False
+    assert snap0.rooms["room_a"].compensated_setpoint == 18.0
+
+    # 1 min later (well before 15 min compensation interval): room drops to 18.88 -> demand ON.
+    # raw = 19.0 + (18.0 - 18.88) = 18.12 -> ceil_half = 18.5 (> 18.0), written immediately.
+    t1 = t0 + timedelta(minutes=1)
+    obs_heat = {
+        **obs_idle,
+        "room_a": make_room_obs(t1, room_temp=18.88, trv_temp=18.0, trv_target=18.0),
+    }
+    snap1 = live_engine.evaluate(t1, make_gateway_obs(), obs_heat)
+    assert snap1.rooms["room_a"].heat_demand is True
+    assert snap1.rooms["room_a"].compensated_setpoint == 18.5
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 18.5
+        for a in snap1.actions
+    )
+
+    # 2 min later: room reaches 19.00 while trv_temp=18.1 -> demand OFF.
+    # raw = 19.0 + (18.1 - 19.0) = 18.1 -> round_half = 18.0, written immediately to close valve.
+    t2 = t1 + timedelta(minutes=2)
+    obs_done = {
+        **obs_idle,
+        "room_a": make_room_obs(t2, room_temp=19.0, trv_temp=18.1, trv_target=18.5),
+    }
+    snap2 = live_engine.evaluate(t2, make_gateway_obs(), obs_done)
+    assert snap2.rooms["room_a"].heat_demand is False
+    assert snap2.rooms["room_a"].compensated_setpoint == 18.0
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 18.0
+        for a in snap2.actions
+    )

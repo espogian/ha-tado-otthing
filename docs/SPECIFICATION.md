@@ -51,19 +51,21 @@ Built-in presets:
 For each room in `heat` mode with an external sensor:
 
 ```text
-B_i = clamp(V_i - S_i, -2.0, +6.0)             # V_i = TRV reading, S_i = external sensor
-C_i = clamp(round_0.5(T_i + B_i), 5.0, 30.0)   # Sent setpoint rounded to 0.5°C step
+B_i = clamp(V_i - S_i, -2.0, +6.0)                          # V_i = TRV reading, S_i = external sensor
+C_i = clamp(ceil_0.5(T_i + B_i), 5.0, 30.0)   if demand ON  # Ensures valve opens above V_i
+C_i = clamp(round_0.5(T_i + B_i), 5.0, 30.0)  if demand OFF # Nearest 0.5°C step when idle
 ```
 
+- Room heat demand is evaluated before rounding `C_i` so that when a room is actively demanding heat (even with a tight `demand_on_delta` such as `0.1°C`), `C_i` rounds up to the next `0.5°C` step (`ceil_0.5`) instead of rounding down to or below `V_i`.
 - Writes are sent when `last_sent` is unset, mode changes, or `|C_i - last_sent| >= 0.5°C`. In live mode, periodic compensation ticks also reconcile against the observed TRV target temperature (`|C_i - trv_target| >= 0.5°C`) outside `write_echo_grace_s` and when no manual knob debounce is pending, automatically recovering from dropped Matter commands.
-- Compensation runs on target changes and periodically every `compensation_interval_s` (default `900 s`).
+- Compensation runs on target changes, `heat_demand` transitions (except the immediate follow-up cycle after a manual TRV knob rotation so the physical display never bounces), and periodically every `compensation_interval_s` (default `900 s`).
 - If an external sensor is unavailable or stale beyond `sensor_stale_timeout_s` (default `14400 s` / 4 h; set to `0` to disable staleness checks and rely solely on Home Assistant availability), the engine falls back to `B_i = 0.0` using the TRV temperature and emits a notification (distinguishing `unavailable` vs `stale` with elapsed age) and `tado_otthing_sensor_fallback` event (including `reason`). In Home Assistant, staleness checks use the freshest `last_reported` timestamp across the sensor and any available sibling `sensor`/`binary_sensor` entities on the same physical device (including source entities of helper/group sensors) so battery-powered multi-sensors remain healthy when temperature is steady.
 
 ## 5. Heat Demand and CH Consent
 
-- **Room demand hysteresis:**
-  - `ON` when TRV is available, active mode is `heat`, TRV is not turned off by the user, and `T_i - R_i >= 0.3°C`.
-  - `OFF` when `T_i - R_i <= 0.0°C`, or effective mode is `off`, or TRV is unavailable / user-off.
+- **Room demand hysteresis** (configurable via **Advanced tuning** options, `demand_on_delta > demand_off_delta`):
+  - `ON` when TRV is available, active mode is `heat`, TRV is not turned off by the user, and `round(T_i - R_i, 4) >= demand_on_delta` (default `0.3°C`).
+  - `OFF` when `round(T_i - R_i, 4) <= demand_off_delta` (default `0.0°C`), or effective mode is `off`, or TRV is unavailable / user-off.
   - Otherwise keeps previous state.
 - **Requested power (`W_tot`):** Sum of `nominal_watts` of all rooms with demand `ON`.
 - **CH consent transitions:**

@@ -51,6 +51,8 @@ from .const import (
     DEFAULT_CH_OFF_DELAY_S,
     DEFAULT_CH_ON_DELAY_S,
     DEFAULT_COMPENSATION_INTERVAL_S,
+    DEFAULT_DEMAND_OFF_DELTA,
+    DEFAULT_DEMAND_ON_DELTA,
     DEFAULT_KNOB_DEBOUNCE_S,
     DEFAULT_NAME,
     DEFAULT_SENSOR_STALE_TIMEOUT_S,
@@ -775,26 +777,61 @@ class TadoOTthingOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """Edit advanced timing and control parameters."""
         raw = dict(self._merged().get(CONF_TUNING, {}))
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self._update_options(
-                {
-                    CONF_TUNING: {
-                        **raw,
-                        "compensation_interval_s": int(user_input["compensation_interval_s"]),
-                        "knob_debounce_s": int(user_input["knob_debounce_s"]),
-                        "ch_on_delay_s": int(user_input["ch_on_delay_s"]),
-                        "ch_off_delay_s": int(user_input["ch_off_delay_s"]),
-                        "sensor_stale_timeout_s": int(user_input["sensor_stale_timeout_s"]),
-                        "ch_enable_hvac_mode": str(user_input["ch_enable_hvac_mode"]),
+            demand_on_delta = round(float(user_input["demand_on_delta"]), 2)
+            demand_off_delta = round(float(user_input["demand_off_delta"]), 2)
+            if demand_on_delta <= demand_off_delta:
+                errors["demand_on_delta"] = "invalid_demand_hysteresis"
+            else:
+                return self._update_options(
+                    {
+                        CONF_TUNING: {
+                            **raw,
+                            "demand_on_delta": demand_on_delta,
+                            "demand_off_delta": demand_off_delta,
+                            "compensation_interval_s": int(user_input["compensation_interval_s"]),
+                            "knob_debounce_s": int(user_input["knob_debounce_s"]),
+                            "ch_on_delay_s": int(user_input["ch_on_delay_s"]),
+                            "ch_off_delay_s": int(user_input["ch_off_delay_s"]),
+                            "sensor_stale_timeout_s": int(user_input["sensor_stale_timeout_s"]),
+                            "ch_enable_hvac_mode": str(user_input["ch_enable_hvac_mode"]),
+                        }
                     }
-                }
-            )
+                )
 
+        defaults = user_input or raw
         schema = vol.Schema(
             {
                 vol.Required(
+                    "demand_on_delta",
+                    default=defaults.get("demand_on_delta", DEFAULT_DEMAND_ON_DELTA),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0.05,
+                        max=2.0,
+                        step=0.05,
+                        unit_of_measurement="°C",
+                        mode=NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Required(
+                    "demand_off_delta",
+                    default=defaults.get("demand_off_delta", DEFAULT_DEMAND_OFF_DELTA),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=-1.0,
+                        max=1.5,
+                        step=0.05,
+                        unit_of_measurement="°C",
+                        mode=NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Required(
                     "compensation_interval_s",
-                    default=raw.get("compensation_interval_s", DEFAULT_COMPENSATION_INTERVAL_S),
+                    default=defaults.get(
+                        "compensation_interval_s", DEFAULT_COMPENSATION_INTERVAL_S
+                    ),
                 ): NumberSelector(
                     NumberSelectorConfig(
                         min=60,
@@ -806,7 +843,7 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                 ),
                 vol.Required(
                     "knob_debounce_s",
-                    default=raw.get("knob_debounce_s", DEFAULT_KNOB_DEBOUNCE_S),
+                    default=defaults.get("knob_debounce_s", DEFAULT_KNOB_DEBOUNCE_S),
                 ): NumberSelector(
                     NumberSelectorConfig(
                         min=1, max=30, step=1, unit_of_measurement="s", mode=NumberSelectorMode.BOX
@@ -814,7 +851,7 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                 ),
                 vol.Required(
                     "ch_on_delay_s",
-                    default=raw.get("ch_on_delay_s", DEFAULT_CH_ON_DELAY_S),
+                    default=defaults.get("ch_on_delay_s", DEFAULT_CH_ON_DELAY_S),
                 ): NumberSelector(
                     NumberSelectorConfig(
                         min=0,
@@ -826,7 +863,7 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                 ),
                 vol.Required(
                     "ch_off_delay_s",
-                    default=raw.get("ch_off_delay_s", DEFAULT_CH_OFF_DELAY_S),
+                    default=defaults.get("ch_off_delay_s", DEFAULT_CH_OFF_DELAY_S),
                 ): NumberSelector(
                     NumberSelectorConfig(
                         min=0,
@@ -838,7 +875,7 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                 ),
                 vol.Required(
                     "sensor_stale_timeout_s",
-                    default=raw.get("sensor_stale_timeout_s", DEFAULT_SENSOR_STALE_TIMEOUT_S),
+                    default=defaults.get("sensor_stale_timeout_s", DEFAULT_SENSOR_STALE_TIMEOUT_S),
                 ): NumberSelector(
                     NumberSelectorConfig(
                         min=0,
@@ -850,7 +887,7 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                 ),
                 vol.Required(
                     "ch_enable_hvac_mode",
-                    default=raw.get("ch_enable_hvac_mode", DEFAULT_CH_ENABLE_HVAC_MODE),
+                    default=defaults.get("ch_enable_hvac_mode", DEFAULT_CH_ENABLE_HVAC_MODE),
                 ): SelectSelector(
                     SelectSelectorConfig(
                         options=[
@@ -862,4 +899,4 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                 ),
             }
         )
-        return self.async_show_form(step_id="tuning", data_schema=schema)
+        return self.async_show_form(step_id="tuning", data_schema=schema, errors=errors)

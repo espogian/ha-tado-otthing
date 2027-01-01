@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from custom_components.tado_otthing.engine import HeatingEngine
-from custom_components.tado_otthing.models import ChStatus, SetChMode
+from custom_components.tado_otthing.models import ChStatus, ScheduleMode, SetChMode, TuningConfig
 from tests.conftest import make_gateway_obs, make_room_obs
 
 ROME = ZoneInfo("Europe/Rome")
@@ -29,6 +29,30 @@ def test_room_demand_hysteresis(live_engine: HeatingEngine) -> None:
 
     # delta = 0.0 -> OFF
     obs["room_a"] = make_room_obs(t0, room_temp=19.0)
+    assert live_engine.evaluate(t0, make_gateway_obs(), obs).rooms["room_a"].heat_demand is False
+
+
+def test_room_demand_custom_tight_hysteresis_and_float_precision(
+    live_engine: HeatingEngine,
+) -> None:
+    live_engine.tuning = TuningConfig(demand_on_delta=0.1, demand_off_delta=0.0)
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    # 19.2 - 19.1 in IEEE-754 is 0.09999999999999787 < 0.1 without rounding
+    live_engine.set_room_override("room_a", ScheduleMode.HEAT, 19.2, t0)
+
+    obs = {rid: make_room_obs(t0, room_temp=19.15) for rid in live_engine.rooms}
+    assert live_engine.evaluate(t0, make_gateway_obs(), obs).rooms["room_a"].heat_demand is False
+
+    # Exactly 0.1 below target -> ON despite IEEE-754 subtraction
+    obs["room_a"] = make_room_obs(t0, room_temp=19.1)
+    assert live_engine.evaluate(t0, make_gateway_obs(), obs).rooms["room_a"].heat_demand is True
+
+    # Inside hysteresis band (0.05 below target) -> stays ON
+    obs["room_a"] = make_room_obs(t0, room_temp=19.15)
+    assert live_engine.evaluate(t0, make_gateway_obs(), obs).rooms["room_a"].heat_demand is True
+
+    # Reaches target -> OFF
+    obs["room_a"] = make_room_obs(t0, room_temp=19.2)
     assert live_engine.evaluate(t0, make_gateway_obs(), obs).rooms["room_a"].heat_demand is False
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -40,6 +41,8 @@ from .models import (
 )
 from .schedule import evaluate_schedule
 
+_HALF_EPS = 1e-9
+
 
 def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
@@ -47,6 +50,10 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 def _round_half(value: float) -> float:
     return round(value * 2.0) / 2.0
+
+
+def _ceil_half(value: float) -> float:
+    return math.ceil(value * 2.0 - _HALF_EPS) / 2.0
 
 
 def _ensure_aware(dt: datetime) -> datetime:
@@ -111,6 +118,7 @@ class HeatingEngine:
         self._last_room_target: dict[str, tuple[ScheduleMode, float | None] | None] = {
             room_id: None for room_id in self.rooms
         }
+        self._suppress_trv_write_once: set[str] = set()
 
         # Optional central thermostat state
         self.last_sent_central_temp: float | None = None
@@ -397,6 +405,7 @@ class HeatingEngine:
             target_temp=clamped,
             expires_at=sched.next_transition,
         )
+        self._suppress_trv_write_once.discard(room_id)
 
     def resume_schedule(self, now: datetime) -> set[str]:
         """Clear all overrides and Away mode, realigning with the active schedule."""
@@ -504,6 +513,7 @@ class HeatingEngine:
         self.set_room_override(room_id, ScheduleMode.HEAT, new_target, now)
         self.last_sent_trv[room_id] = obs.trv_target_temp
         self.trv_turned_off_by_ha[room_id] = False
+        self._suppress_trv_write_once.add(room_id)
         return True
 
     def next_deadline(self, now: datetime) -> datetime | None:
@@ -639,6 +649,19 @@ class HeatingEngine:
                 in_startup_grace=in_startup_grace,
             )
 
+            # Evaluate room heat demand hysteresis before TRV rounding so an active
+            # heat request never rounds down below the TRV's own local reading.
+            prev_demand = self.room_demand.get(room_id, False)
+            demand = self._update_room_demand(
+                room_id=room_id,
+                obs=obs,
+                eff_mode=eff_mode,
+                eff_target=eff_target,
+                room_temp=room_temp,
+                trv_off_by_user=trv_off_by_user,
+            )
+            demand_changed = demand != prev_demand
+
             # Compute local TRV compensation.
             bias = 0.0
             comp_setpoint: float | None = None
@@ -657,17 +680,25 @@ class HeatingEngine:
                         ),
                         2,
                     )
+                rounder = _ceil_half if demand else _round_half
                 comp_setpoint = _clamp(
-                    _round_half(eff_target + bias),
+                    rounder(eff_target + bias),
                     self.tuning.trv_min,
                     self.tuning.trv_max,
                 )
 
-            # Emit TRV sync writes only when due.
+            suppress_write = room_id in self._suppress_trv_write_once
+            self._suppress_trv_write_once.discard(room_id)
+
+            # Emit TRV sync writes only when due (or on demand transitions).
             if (
                 self.ha_control
                 and obs.trv_available
-                and (comp_due or target_changed or room_id in reenable_set)
+                and (
+                    force_compensation
+                    or room_id in reenable_set
+                    or (not suppress_write and (comp_due or target_changed or demand_changed))
+                )
             ):
                 if eff_mode == ScheduleMode.OFF:
                     if effective_trv_mode != "off":
@@ -716,15 +747,6 @@ class HeatingEngine:
                             seconds=self.tuning.write_echo_grace_s
                         )
 
-            # Evaluate room heat demand hysteresis.
-            demand = self._update_room_demand(
-                room_id=room_id,
-                obs=obs,
-                eff_mode=eff_mode,
-                eff_target=eff_target,
-                room_temp=room_temp,
-                trv_off_by_user=trv_off_by_user,
-            )
             if demand:
                 requested_watts += room_cfg.nominal_watts
                 waiting_room_names.append(room_cfg.name)
@@ -848,6 +870,7 @@ class HeatingEngine:
         self.last_sent_central_temp = None
         self.last_sent_central_mode = None
         self.last_compensation_at = None
+        self._suppress_trv_write_once.clear()
 
     def _clear_ch_and_waiting_timers(self) -> None:
         self.ch_enabled = False
@@ -1053,11 +1076,11 @@ class HeatingEngine:
             self.room_demand[room_id] = False
             return False
 
-        delta = eff_target - room_temp
+        delta = round(eff_target - room_temp, 4)
         current = self.room_demand.get(room_id, False)
-        if delta >= self.tuning.demand_on_delta:
+        if delta >= round(self.tuning.demand_on_delta, 4):
             current = True
-        elif delta <= self.tuning.demand_off_delta:
+        elif delta <= round(self.tuning.demand_off_delta, 4):
             current = False
         self.room_demand[room_id] = current
         return current
