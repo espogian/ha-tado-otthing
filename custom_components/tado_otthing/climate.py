@@ -15,7 +15,7 @@ from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CLIMATE_PRESET_OVERRIDE, CLIMATE_PRESET_SCHEDULE
+from .const import CLIMATE_PRESET_AWAY, CLIMATE_PRESET_OVERRIDE, CLIMATE_PRESET_SCHEDULE
 from .coordinator import TadoOTthingCoordinator
 from .entity import TadoOTthingControllerEntity, TadoOTthingRoomEntity
 from .models import ScheduleMode
@@ -40,7 +40,11 @@ class CentralHeatingClimate(TadoOTthingControllerEntity, ClimateEntity):
     _attr_name = "Heating"
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes: ClassVar[list[HVACMode]] = [HVACMode.OFF, HVACMode.HEAT]
-    _attr_preset_modes: ClassVar[list[str]] = [CLIMATE_PRESET_SCHEDULE, CLIMATE_PRESET_OVERRIDE]
+    _attr_preset_modes: ClassVar[list[str]] = [
+        CLIMATE_PRESET_SCHEDULE,
+        CLIMATE_PRESET_OVERRIDE,
+        CLIMATE_PRESET_AWAY,
+    ]
     _attr_target_temperature_step = 0.5
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
@@ -88,6 +92,8 @@ class CentralHeatingClimate(TadoOTthingControllerEntity, ClimateEntity):
     @property
     def preset_mode(self) -> str:
         snap = self.coordinator.last_snapshot
+        if snap and snap.away_active:
+            return CLIMATE_PRESET_AWAY
         if snap and snap.general_override_active:
             return CLIMATE_PRESET_OVERRIDE
         return CLIMATE_PRESET_SCHEDULE
@@ -107,6 +113,11 @@ class CentralHeatingClimate(TadoOTthingControllerEntity, ClimateEntity):
                 if snap.general_override_expires_at
                 else None
             ),
+            "away_active": snap.away_active,
+            "away_mode": snap.away_mode.value,
+            "away_temperature": snap.away_temperature,
+            "away_pending": snap.away_pending,
+            "away_overridden": snap.away_overridden,
             "requested_watts": snap.requested_watts,
             "ch_status": snap.ch_status.value,
             "ch_reason": snap.ch_reason,
@@ -128,6 +139,8 @@ class CentralHeatingClimate(TadoOTthingControllerEntity, ClimateEntity):
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         if preset_mode == CLIMATE_PRESET_SCHEDULE:
             await self.coordinator.async_resume_schedule()
+        elif preset_mode == CLIMATE_PRESET_AWAY:
+            await self.coordinator.async_set_away_mode(True)
 
 
 class RoomHeatingClimate(TadoOTthingRoomEntity, ClimateEntity):
@@ -136,7 +149,11 @@ class RoomHeatingClimate(TadoOTthingRoomEntity, ClimateEntity):
     _attr_name = "Thermostat"
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes: ClassVar[list[HVACMode]] = [HVACMode.OFF, HVACMode.HEAT]
-    _attr_preset_modes: ClassVar[list[str]] = [CLIMATE_PRESET_SCHEDULE, CLIMATE_PRESET_OVERRIDE]
+    _attr_preset_modes: ClassVar[list[str]] = [
+        CLIMATE_PRESET_SCHEDULE,
+        CLIMATE_PRESET_OVERRIDE,
+        CLIMATE_PRESET_AWAY,
+    ]
     _attr_target_temperature_step = 0.5
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE

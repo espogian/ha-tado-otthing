@@ -15,6 +15,13 @@ class ScheduleMode(StrEnum):
     OFF = "off"
 
 
+class AwayMode(StrEnum):
+    """Heating behavior applied while Away mode is active."""
+
+    OFF = "off"
+    ECO = "eco"
+
+
 class ChStatus(StrEnum):
     """High-level status of the central heating demand gate."""
 
@@ -49,6 +56,9 @@ class GatewayConfig:
     flame_binary_sensor_entity_id: str | None = None
     central_thermostat_entity_id: str | None = None
     auto_manage_bypass: bool = True
+    presence_entity_id: str | None = None
+    away_mode: AwayMode = AwayMode.OFF
+    away_delay_minutes: int = 15
 
 
 @dataclass(slots=True, frozen=True)
@@ -140,6 +150,7 @@ class RuntimeParams:
     w_on: float = 1800.0
     w_off: float = 1300.0
     waiting_alert_minutes: int = 45
+    away_temperature: float = 16.0
     room_offsets: dict[str, float] = field(default_factory=dict)
 
 
@@ -195,6 +206,7 @@ class GatewayObservation:
     central_available: bool = False
     central_hvac_mode: str | None = None
     central_target_temp: float | None = None
+    presence_home: bool | None = None
 
 
 # Declarative output actions emitted by the pure-Python engine.
@@ -309,6 +321,13 @@ class EngineSnapshot:
     general_target: float | None
     general_override_active: bool
     general_override_expires_at: datetime | None
+    away_active: bool
+    away_manual: bool
+    away_pending: bool
+    away_overridden: bool
+    away_mode: AwayMode
+    away_temperature: float
+    presence_home: bool | None
     average_temperature: float | None
     requested_watts: float
     ch_enabled: bool

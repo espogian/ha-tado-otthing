@@ -12,6 +12,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     EVENT_HOMEASSISTANT_STARTED,
+    STATE_OFF,
     STATE_ON,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
@@ -26,6 +27,9 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_AUTO_MANAGE_BYPASS,
+    CONF_AWAY_DELAY_MINUTES,
+    CONF_AWAY_MODE,
+    CONF_AWAY_TEMPERATURE,
     CONF_BYPASS_SWITCH,
     CONF_CENTRAL_THERMOSTAT,
     CONF_CH_CLIMATE,
@@ -34,6 +38,7 @@ from .const import (
     CONF_INITIAL_SCHEDULE,
     CONF_NAME,
     CONF_NOMINAL_WATTS,
+    CONF_PRESENCE_ENTITY,
     CONF_ROOM_ID,
     CONF_ROOM_NAME,
     CONF_ROOMS,
@@ -41,6 +46,9 @@ from .const import (
     CONF_SENSOR_ENTITY,
     CONF_TRV_ENTITY,
     CONF_TUNING,
+    DEFAULT_AWAY_DELAY_MINUTES,
+    DEFAULT_AWAY_MODE,
+    DEFAULT_AWAY_TEMPERATURE,
     DEFAULT_BIAS_MAX,
     DEFAULT_BIAS_MIN,
     DEFAULT_CH_ENABLE_HVAC_MODE,
@@ -67,6 +75,7 @@ from .const import (
 )
 from .engine import HeatingEngine
 from .models import (
+    AwayMode,
     DismissNotification,
     EmitEvent,
     EngineAction,
@@ -105,8 +114,30 @@ def _is_available(state: State | None) -> bool:
     return state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
 
 
+def _parse_presence_home(state: State | None) -> bool | None:
+    if not _is_available(state) or state is None:
+        return None
+    if state.domain in ("person", "device_tracker"):
+        return state.state == "home"
+    if state.domain in ("binary_sensor", "input_boolean", "switch"):
+        if state.state == STATE_ON:
+            return True
+        if state.state == STATE_OFF:
+            return False
+        return None
+    numeric = _parse_float(state.state)
+    if numeric is not None:
+        return numeric > 0
+    return None
+
+
 def build_gateway_config(config: dict[str, Any]) -> GatewayConfig:
     """Build GatewayConfig from merged config entry data and options."""
+    raw_away_mode = str(config.get(CONF_AWAY_MODE, DEFAULT_AWAY_MODE))
+    try:
+        away_mode = AwayMode(raw_away_mode)
+    except ValueError:
+        away_mode = AwayMode.OFF
     return GatewayConfig(
         ch_climate_entity_id=str(config[CONF_CH_CLIMATE]),
         bypass_switch_entity_id=config.get(CONF_BYPASS_SWITCH) or None,
@@ -114,6 +145,11 @@ def build_gateway_config(config: dict[str, Any]) -> GatewayConfig:
         flame_binary_sensor_entity_id=config.get(CONF_FLAME_SENSOR) or None,
         central_thermostat_entity_id=config.get(CONF_CENTRAL_THERMOSTAT) or None,
         auto_manage_bypass=bool(config.get(CONF_AUTO_MANAGE_BYPASS, True)),
+        presence_entity_id=config.get(CONF_PRESENCE_ENTITY) or None,
+        away_mode=away_mode,
+        away_delay_minutes=max(
+            0, int(config.get(CONF_AWAY_DELAY_MINUTES, DEFAULT_AWAY_DELAY_MINUTES))
+        ),
     )
 
 
@@ -191,6 +227,7 @@ class TadoOTthingCoordinator:
             w_on=DEFAULT_W_ON,
             w_off=DEFAULT_W_OFF,
             waiting_alert_minutes=DEFAULT_WAITING_ALERT_MINUTES,
+            away_temperature=float(merged.get(CONF_AWAY_TEMPERATURE, DEFAULT_AWAY_TEMPERATURE)),
             room_offsets={room.room_id: 0.0 for room in rooms},
         )
 
@@ -285,6 +322,7 @@ class TadoOTthingCoordinator:
             self.engine.gateway.fault_binary_sensor_entity_id,
             self.engine.gateway.flame_binary_sensor_entity_id,
             self.engine.gateway.central_thermostat_entity_id,
+            self.engine.gateway.presence_entity_id,
         ):
             if optional_entity:
                 entities.append(optional_entity)
@@ -318,6 +356,8 @@ class TadoOTthingCoordinator:
                 self.engine.params.w_off = float(raw_params["w_off"])
             if "waiting_alert_minutes" in raw_params:
                 self.engine.params.waiting_alert_minutes = int(raw_params["waiting_alert_minutes"])
+            if "away_temperature" in raw_params:
+                self.engine.params.away_temperature = float(raw_params["away_temperature"])
             raw_offsets = raw_params.get("room_offsets")
             if isinstance(raw_offsets, dict):
                 for room_id in self.engine.rooms:
@@ -335,6 +375,7 @@ class TadoOTthingCoordinator:
                 "w_on": self.engine.params.w_on,
                 "w_off": self.engine.params.w_off,
                 "waiting_alert_minutes": self.engine.params.waiting_alert_minutes,
+                "away_temperature": self.engine.params.away_temperature,
                 "room_offsets": dict(self.engine.params.room_offsets),
             },
             "engine": self.engine.export_state(),
@@ -361,6 +402,9 @@ class TadoOTthingCoordinator:
             self.hass.states.get(gw.central_thermostat_entity_id)
             if gw.central_thermostat_entity_id
             else None
+        )
+        presence_state = (
+            self.hass.states.get(gw.presence_entity_id) if gw.presence_entity_id else None
         )
 
         gateway_obs = GatewayObservation(
@@ -391,6 +435,7 @@ class TadoOTthingCoordinator:
                 if _is_available(central_state) and central_state
                 else None
             ),
+            presence_home=_parse_presence_home(presence_state),
         )
 
         room_obs: dict[str, RoomObservation] = {}
@@ -436,6 +481,10 @@ class TadoOTthingCoordinator:
         if not entity_id:
             return
         now = dt_util.now()
+
+        if entity_id == self.engine.gateway.presence_entity_id:
+            self.hass.async_create_task(self.async_evaluate(save=True))
+            return
 
         # Check if this is a user-adjustable thermostat/TRV outside the echo grace window.
         if entity_id == self.engine.gateway.central_thermostat_entity_id:
@@ -775,6 +824,24 @@ class TadoOTthingCoordinator:
         """Update the waiting-room alert delay in minutes."""
         self.engine.params.waiting_alert_minutes = minutes
         await self.async_evaluate(save=True)
+
+    async def async_set_away_mode(self, active: bool) -> None:
+        """Manually enable or disable Away mode."""
+        now = dt_util.now()
+        reenable = self.engine.set_away_mode(active, now)
+        await self.async_evaluate(
+            force_compensation=True,
+            reenable_off_trv_rooms=reenable or None,
+            save=True,
+        )
+
+    async def async_set_away_temperature(self, temperature: float) -> None:
+        """Update the eco temperature used while Away mode is active."""
+        self.engine.params.away_temperature = max(
+            self.engine.tuning.target_min,
+            min(self.engine.tuning.target_max, float(temperature)),
+        )
+        await self.async_evaluate(force_compensation=self.engine.away_active, save=True)
 
     async def async_set_room_offset(self, room_id: str, offset: float) -> None:
         """Update a room's static comfort offset."""

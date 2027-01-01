@@ -38,6 +38,14 @@ Built-in presets:
 - **User-off TRVs:** A TRV manually switched to `off` is respected (`0 W`, never forced back to `heat`) until turned back on or **Resume schedule** is pressed.
 - **Expiration & restart:** All overrides store an absolute `expires_at` timestamp (the next schedule transition). On restart, overrides with `expires_at > now` are restored; expired ones are discarded. Every schedule transition expires all overrides, even when adjacent blocks share the same temperature.
 
+## 3.1 Presence & Away Mode
+
+- **Automatic activation:** When an optional presence entity (`zone`, `binary_sensor`, `input_boolean`, or `person`) reports nobody home continuously for `away_delay_minutes` (default `15 min`), Away mode activates and clears active room/general overrides.
+- **Manual activation:** Selecting the `away` preset on the central `climate` entity activates Away mode immediately even without a presence sensor.
+- **Behavior:** Configurable between `off` (suspends heating and turns TRVs `off`) and `eco` (maintains `away_temperature`, default `16.0°C`, across all rooms and across schedule transitions).
+- **Remote pre-heating override:** Any manual heating action while Away is active or pending (setting `schedule` preset, pressing **Resume schedule**, turning central climate `heat`, or setting a `HEAT` temperature override) cancels Away mode and keeps auto-away suspended until someone returns home (or the user re-selects the `away` preset).
+- **Visibility:** Exposed via the `away` preset on the central `climate` entity, the `Away mode` binary sensor, the `Away temperature` number entity, and the `tado_otthing_away_changed` Home Assistant bus event.
+
 ## 4. Temperature Compensation
 
 For each room in `heat` mode with an external sensor:

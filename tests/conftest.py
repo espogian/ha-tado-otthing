@@ -9,6 +9,7 @@ import pytest
 
 from custom_components.tado_otthing.engine import HeatingEngine
 from custom_components.tado_otthing.models import (
+    AwayMode,
     GatewayConfig,
     GatewayObservation,
     RoomConfig,
@@ -61,6 +62,9 @@ def make_gateway(
     with_bypass: bool = True,
     with_central: bool = True,
     auto_manage_bypass: bool = True,
+    presence_entity_id: str | None = None,
+    away_mode: AwayMode = AwayMode.OFF,
+    away_delay_minutes: int = 15,
 ) -> GatewayConfig:
     """Return a synthetic gateway configuration."""
     return GatewayConfig(
@@ -70,6 +74,9 @@ def make_gateway(
         flame_binary_sensor_entity_id="binary_sensor.gateway_flame",
         central_thermostat_entity_id="climate.central_thermostat" if with_central else None,
         auto_manage_bypass=auto_manage_bypass,
+        presence_entity_id=presence_entity_id,
+        away_mode=away_mode,
+        away_delay_minutes=away_delay_minutes,
     )
 
 
@@ -80,6 +87,7 @@ def make_gateway_obs(
     fault_active: bool = False,
     central_hvac_mode: str = "heat",
     central_target_temp: float = 19.0,
+    presence_home: bool | None = None,
 ) -> GatewayObservation:
     """Return a synthetic gateway observation."""
     return GatewayObservation(
@@ -92,6 +100,7 @@ def make_gateway_obs(
         central_available=True,
         central_hvac_mode=central_hvac_mode,
         central_target_temp=central_target_temp,
+        presence_home=presence_home,
     )
 
 

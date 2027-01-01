@@ -26,6 +26,9 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_AUTO_MANAGE_BYPASS,
+    CONF_AWAY_DELAY_MINUTES,
+    CONF_AWAY_MODE,
+    CONF_AWAY_TEMPERATURE,
     CONF_BYPASS_SWITCH,
     CONF_CENTRAL_THERMOSTAT,
     CONF_CH_CLIMATE,
@@ -33,6 +36,7 @@ from .const import (
     CONF_FLAME_SENSOR,
     CONF_NAME,
     CONF_NOMINAL_WATTS,
+    CONF_PRESENCE_ENTITY,
     CONF_ROOM_ID,
     CONF_ROOM_NAME,
     CONF_ROOMS,
@@ -40,6 +44,9 @@ from .const import (
     CONF_SENSOR_ENTITY,
     CONF_TRV_ENTITY,
     CONF_TUNING,
+    DEFAULT_AWAY_DELAY_MINUTES,
+    DEFAULT_AWAY_MODE,
+    DEFAULT_AWAY_TEMPERATURE,
     DEFAULT_CH_ENABLE_HVAC_MODE,
     DEFAULT_CH_OFF_DELAY_S,
     DEFAULT_CH_ON_DELAY_S,
@@ -53,7 +60,7 @@ from .const import (
     PRESET_TWO_SLOT_DAILY,
     PRESET_WEEKDAY_WEEKEND,
 )
-from .models import ScheduleEntry, ScheduleMode
+from .models import AwayMode, ScheduleEntry, ScheduleMode
 from .schedule import (
     default_two_slot_schedule,
     format_entry_label,
@@ -301,6 +308,7 @@ class TadoOTthingOptionsFlow(OptionsFlow):
             step_id="init",
             menu_options=[
                 "gateway",
+                "presence",
                 "add_room",
                 "edit_room",
                 "remove_room",
@@ -308,6 +316,82 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                 "tuning",
             ],
         )
+
+    async def async_step_presence(
+        self,
+        user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Configure optional presence entity and Away mode behavior."""
+        merged = self._merged()
+        coordinator = self._coordinator()
+        current_temp = (
+            coordinator.engine.params.away_temperature
+            if coordinator is not None
+            else float(merged.get(CONF_AWAY_TEMPERATURE, DEFAULT_AWAY_TEMPERATURE))
+        )
+
+        if user_input is not None:
+            away_temp = float(user_input[CONF_AWAY_TEMPERATURE])
+            if coordinator is not None:
+                await coordinator.async_set_away_temperature(away_temp)
+            return self._update_options(
+                {
+                    CONF_PRESENCE_ENTITY: user_input.get(CONF_PRESENCE_ENTITY) or None,
+                    CONF_AWAY_MODE: str(user_input[CONF_AWAY_MODE]),
+                    CONF_AWAY_TEMPERATURE: away_temp,
+                    CONF_AWAY_DELAY_MINUTES: int(user_input[CONF_AWAY_DELAY_MINUTES]),
+                }
+            )
+
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_PRESENCE_ENTITY,
+                    description={"suggested_value": merged.get(CONF_PRESENCE_ENTITY)},
+                ): EntitySelector(
+                    EntitySelectorConfig(
+                        domain=["zone", "binary_sensor", "input_boolean", "person"]
+                    )
+                ),
+                vol.Required(
+                    CONF_AWAY_MODE,
+                    default=merged.get(CONF_AWAY_MODE, DEFAULT_AWAY_MODE),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[
+                            SelectOptionDict(value=AwayMode.OFF.value, label="Turn heating off"),
+                            SelectOptionDict(value=AwayMode.ECO.value, label="Eco temperature"),
+                        ],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Required(
+                    CONF_AWAY_TEMPERATURE,
+                    default=current_temp,
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=DEFAULT_TARGET_MIN,
+                        max=DEFAULT_TARGET_MAX,
+                        step=0.5,
+                        unit_of_measurement="°C",
+                        mode=NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Required(
+                    CONF_AWAY_DELAY_MINUTES,
+                    default=int(merged.get(CONF_AWAY_DELAY_MINUTES, DEFAULT_AWAY_DELAY_MINUTES)),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        max=120,
+                        step=1,
+                        unit_of_measurement="min",
+                        mode=NumberSelectorMode.BOX,
+                    )
+                ),
+            }
+        )
+        return self.async_show_form(step_id="presence", data_schema=schema)
 
     async def async_step_gateway(
         self,

@@ -33,7 +33,7 @@ custom_components/tado_otthing/
 
 ## Device Hierarchy
 
-- **Controller Device:** Central `climate`, `HA control` and `Simulation mode` switches, watt threshold and alert delay numbers, global `Resume schedule` button, power/status/schedule/target/waiting sensors, CH consent and waiting alert binary sensors.
+- **Controller Device:** Central `climate` (with `schedule`, `override`, and `away` presets), `HA control` and `Simulation mode` switches, watt threshold / alert delay / away temperature numbers, global `Resume schedule` button, power/status/schedule/target/waiting sensors, CH consent, waiting alert, and Away mode binary sensors.
 - **Room Sub-Devices (`via_device_id`):** One sub-device per configured room linked to the controller's Device Registry ID so each can be assigned to its own Home Assistant Area. Exposes a virtual `climate` entity (showing real room temperature and logical target), comfort offset number, room `Resume schedule` button, heat demand binary sensor, and diagnostic compensation bias / sensor fallback entities.
 
 ## Local Development & Testing

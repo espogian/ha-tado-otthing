@@ -39,6 +39,7 @@
         "title": "Tado OTthing Controller Options",
         "menu_options": {
           "gateway": "Gateway & central thermostat",
+          "presence": "Presence & Away mode",
           "add_room": "Add room",
           "edit_room": "Edit room",
           "remove_room": "Remove room",
@@ -55,6 +56,16 @@
           "fault_binary_sensor_entity_id": "OTthing fault binary sensor (optional)",
           "flame_binary_sensor_entity_id": "OTthing flame binary sensor (optional)",
           "central_thermostat_entity_id": "Central thermostat climate entity (optional)"
+        }
+      },
+      "presence": {
+        "title": "Presence & Away mode",
+        "description": "Optionally turn heating off or hold an Eco temperature when nobody is home. Any manual heating override while away suspends Away mode until someone returns home.",
+        "data": {
+          "presence_entity_id": "Presence entity (zone, binary sensor, input boolean, or person)",
+          "away_mode": "Away behavior",
+          "away_temperature": "Away Eco temperature (used in Eco mode)",
+          "away_delay_minutes": "Away activation delay (minutes)"
         }
       },
       "add_room": {

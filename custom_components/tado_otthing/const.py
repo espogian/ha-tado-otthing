@@ -13,6 +13,10 @@ CONF_AUTO_MANAGE_BYPASS = "auto_manage_bypass"
 CONF_FAULT_SENSOR = "fault_binary_sensor_entity_id"
 CONF_FLAME_SENSOR = "flame_binary_sensor_entity_id"
 CONF_CENTRAL_THERMOSTAT = "central_thermostat_entity_id"
+CONF_PRESENCE_ENTITY = "presence_entity_id"
+CONF_AWAY_MODE = "away_mode"
+CONF_AWAY_TEMPERATURE = "away_temperature"
+CONF_AWAY_DELAY_MINUTES = "away_delay_minutes"
 CONF_SCHEDULE_PRESET = "schedule_preset"
 CONF_ROOMS = "rooms"
 CONF_ROOM_ID = "room_id"
@@ -50,11 +54,15 @@ DEFAULT_CH_OFF_DELAY_S = 120
 DEFAULT_SENSOR_STALE_TIMEOUT_S = 3600
 DEFAULT_STARTUP_GRACE_S = 60
 DEFAULT_CH_ENABLE_HVAC_MODE = "auto"
+DEFAULT_AWAY_MODE = "off"
+DEFAULT_AWAY_TEMPERATURE = 16.0
+DEFAULT_AWAY_DELAY_MINUTES = 15
 
 # Events
 EVENT_WAITING_ALERT = f"{DOMAIN}_waiting_alert"
 EVENT_SENSOR_FALLBACK = f"{DOMAIN}_sensor_fallback"
 EVENT_FAULT = f"{DOMAIN}_fault"
+EVENT_AWAY_CHANGED = f"{DOMAIN}_away_changed"
 
 # Services
 SERVICE_SET_SCHEDULE = "set_schedule"
@@ -68,3 +76,4 @@ NOTIF_FAULT_PREFIX = f"{DOMAIN}_fault"
 # Preset modes for climate entities
 CLIMATE_PRESET_SCHEDULE = "schedule"
 CLIMATE_PRESET_OVERRIDE = "override"
+CLIMATE_PRESET_AWAY = "away"

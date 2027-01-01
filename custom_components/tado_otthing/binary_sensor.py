@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
@@ -25,6 +27,7 @@ async def async_setup_entry(
     entities: list[BinarySensorEntity] = [
         ChConsentBinarySensor(coordinator),
         WaitingAlertBinarySensor(coordinator),
+        AwayModeBinarySensor(coordinator),
     ]
     for room_id in coordinator.engine.rooms:
         entities.append(RoomHeatDemandBinarySensor(coordinator, room_id))
@@ -63,6 +66,39 @@ class WaitingAlertBinarySensor(TadoOTthingControllerEntity, BinarySensorEntity):
     def is_on(self) -> bool:
         snap = self.coordinator.last_snapshot
         return snap.waiting_alert_active if snap else False
+
+
+class AwayModeBinarySensor(TadoOTthingControllerEntity, BinarySensorEntity):
+    """Indicates whether Away mode is currently active."""
+
+    _attr_name = "Away mode"
+
+    def __init__(self, coordinator: TadoOTthingCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry_id}_away_mode"
+
+    @property
+    def icon(self) -> str:
+        return "mdi:home-export-outline" if self.is_on else "mdi:home-account"
+
+    @property
+    def is_on(self) -> bool:
+        snap = self.coordinator.last_snapshot
+        return snap.away_active if snap else False
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        snap = self.coordinator.last_snapshot
+        if snap is None:
+            return {}
+        return {
+            "away_mode": snap.away_mode.value,
+            "away_temperature": snap.away_temperature,
+            "presence_home": snap.presence_home,
+            "away_pending": snap.away_pending,
+            "away_overridden": snap.away_overridden,
+            "away_manual": snap.away_manual,
+        }
 
 
 class RoomHeatDemandBinarySensor(TadoOTthingRoomEntity, BinarySensorEntity):

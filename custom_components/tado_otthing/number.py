@@ -24,6 +24,7 @@ async def async_setup_entry(
         StartWattThresholdNumber(coordinator),
         StopWattThresholdNumber(coordinator),
         WaitingAlertMinutesNumber(coordinator),
+        AwayTemperatureNumber(coordinator),
     ]
     for room_id in coordinator.engine.rooms:
         entities.append(RoomComfortOffsetNumber(coordinator, room_id))
@@ -103,6 +104,29 @@ class WaitingAlertMinutesNumber(TadoOTthingControllerEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         await self.coordinator.async_set_waiting_alert_minutes(int(value))
+
+
+class AwayTemperatureNumber(TadoOTthingControllerEntity, NumberEntity):
+    """Eco temperature maintained while Away mode is active in eco mode."""
+
+    _attr_name = "Away temperature"
+    _attr_device_class = NumberDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_native_step = 0.5
+    _attr_mode = NumberMode.BOX
+
+    def __init__(self, coordinator: TadoOTthingCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry_id}_away_temperature"
+        self._attr_native_min_value = coordinator.engine.tuning.target_min
+        self._attr_native_max_value = coordinator.engine.tuning.target_max
+
+    @property
+    def native_value(self) -> float:
+        return self.coordinator.engine.params.away_temperature
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.coordinator.async_set_away_temperature(float(value))
 
 
 class RoomComfortOffsetNumber(TadoOTthingRoomEntity, NumberEntity):

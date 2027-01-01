@@ -7,6 +7,7 @@ from typing import Any
 
 from .const import (
     DOMAIN,
+    EVENT_AWAY_CHANGED,
     EVENT_FAULT,
     EVENT_SENSOR_FALLBACK,
     EVENT_WAITING_ALERT,
@@ -15,6 +16,7 @@ from .const import (
     NOTIF_WAITING_PREFIX,
 )
 from .models import (
+    AwayMode,
     ChStatus,
     DeviceWriteAction,
     DismissNotification,
@@ -77,6 +79,14 @@ class HeatingEngine:
         self.general_override: OverrideState | None = None
         self.room_overrides: dict[str, OverrideState] = {}
 
+        # Presence / Away state
+        self.away_active: bool = False
+        self.away_manual: bool = False
+        self.away_overridden_while_empty: bool = False
+        self.away_pending_since: datetime | None = None
+        self._last_presence_home: bool | None = None
+        self._pending_away_event: tuple[bool, str] | None = None
+
         # Per-room control state
         self.room_demand: dict[str, bool] = {room_id: False for room_id in self.rooms}
         self.last_sent_trv: dict[str, float | None] = {room_id: None for room_id in self.rooms}
@@ -135,6 +145,13 @@ class HeatingEngine:
             "trv_turned_off_by_ha": dict(self.trv_turned_off_by_ha),
             "last_sent_central_temp": self.last_sent_central_temp,
             "last_sent_central_mode": self.last_sent_central_mode,
+            "away_active": self.away_active,
+            "away_manual": self.away_manual,
+            "away_overridden_while_empty": self.away_overridden_while_empty,
+            "away_pending_since": (
+                self.away_pending_since.isoformat() if self.away_pending_since else None
+            ),
+            "last_presence_home": self._last_presence_home,
         }
 
     def restore_state(self, data: dict[str, Any], now: datetime) -> None:
@@ -184,6 +201,24 @@ class HeatingEngine:
         self.last_sent_central_temp = float(raw_ct) if raw_ct is not None else None
         raw_cm = data.get("last_sent_central_mode")
         self.last_sent_central_mode = str(raw_cm) if raw_cm is not None else None
+
+        if "away_active" in data:
+            self.away_active = bool(data["away_active"])
+        if "away_manual" in data:
+            self.away_manual = bool(data["away_manual"])
+        if "away_overridden_while_empty" in data:
+            self.away_overridden_while_empty = bool(data["away_overridden_while_empty"])
+        raw_pending = data.get("away_pending_since")
+        if isinstance(raw_pending, str):
+            try:
+                parsed = datetime.fromisoformat(raw_pending)
+                self.away_pending_since = parsed if parsed.tzinfo is not None else None
+            except ValueError:
+                self.away_pending_since = None
+        else:
+            self.away_pending_since = None
+        raw_presence = data.get("last_presence_home")
+        self._last_presence_home = bool(raw_presence) if raw_presence is not None else None
 
     def set_simulation_mode(self, enabled: bool) -> None:
         """Toggle simulation/dry-run mode.
@@ -237,6 +272,7 @@ class HeatingEngine:
         self.ha_control = True
         self.general_override = None
         self.room_overrides.clear()
+        self.away_pending_since = None
         self._reset_last_sent()
         self._clear_ch_and_waiting_timers()
 
@@ -270,6 +306,8 @@ class HeatingEngine:
         """Turn the central logical climate entity on or off without touching OTthing bypass."""
         _ensure_aware(now)
         self.heating_enabled = enabled
+        if enabled and (self.away_active or self.away_pending_since is not None):
+            self._deactivate_away(source="manual_override", mark_overridden_if_empty=True)
         if not enabled:
             self._clear_ch_and_waiting_timers()
         return self.evaluate(
@@ -280,6 +318,23 @@ class HeatingEngine:
             reenable_off_trv_rooms=set(self.rooms.keys()) if enabled else None,
         )
 
+    def set_away_mode(self, active: bool, now: datetime) -> set[str]:
+        """Manually enable or disable Away mode."""
+        _ensure_aware(now)
+        if active:
+            self.away_pending_since = None
+            self.away_overridden_while_empty = False
+            self.away_manual = True
+            self.general_override = None
+            self.room_overrides.clear()
+            if not self.away_active:
+                self.away_active = True
+                self._pending_away_event = (True, "manual")
+            return set(self.rooms.keys()) if self.gateway.away_mode == AwayMode.ECO else set()
+
+        self._deactivate_away(source="manual_override", mark_overridden_if_empty=True)
+        return set(self.rooms.keys())
+
     def set_general_override(
         self,
         mode: ScheduleMode,
@@ -288,7 +343,8 @@ class HeatingEngine:
     ) -> None:
         """Apply a general override until the next schedule transition.
 
-        Existing per-room overrides are preserved.
+        Existing per-room overrides are preserved. Setting a HEAT override while Away
+        is active suspends Away until someone returns home.
         """
         _ensure_aware(now)
         sched = evaluate_schedule(self.params.schedule, now)
@@ -299,6 +355,8 @@ class HeatingEngine:
         )
         if mode == ScheduleMode.HEAT:
             self.heating_enabled = True
+            if self.away_active or self.away_pending_since is not None:
+                self._deactivate_away(source="manual_override", mark_overridden_if_empty=True)
         self.general_override = OverrideState(
             mode=mode,
             target_temp=clamped,
@@ -322,6 +380,8 @@ class HeatingEngine:
             if mode == ScheduleMode.HEAT and target_temp is not None
             else None
         )
+        if mode == ScheduleMode.HEAT and (self.away_active or self.away_pending_since is not None):
+            self._deactivate_away(source="manual_override", mark_overridden_if_empty=True)
         self.room_overrides[room_id] = OverrideState(
             mode=mode,
             target_temp=clamped,
@@ -329,11 +389,15 @@ class HeatingEngine:
         )
 
     def resume_schedule(self, now: datetime) -> set[str]:
-        """Clear all general and per-room overrides and re-enable TRVs for the active schedule."""
+        """Clear all overrides and Away mode, realigning with the active schedule."""
         _ensure_aware(now)
         self.general_override = None
         self.room_overrides.clear()
         self.heating_enabled = True
+        if self.away_active or self.away_pending_since is not None:
+            self._deactivate_away(source="manual_override", mark_overridden_if_empty=True)
+        else:
+            self.away_manual = False
         return set(self.rooms.keys())
 
     def resume_room(self, room_id: str, now: datetime) -> set[str]:
@@ -449,6 +513,10 @@ class HeatingEngine:
             candidates.append(
                 self.waiting_since + timedelta(minutes=self.params.waiting_alert_minutes)
             )
+        if self.away_pending_since is not None and not self.away_active:
+            candidates.append(
+                self.away_pending_since + timedelta(minutes=self.gateway.away_delay_minutes)
+            )
         if self._has_pending_startup_alert and self.started_at is not None:
             candidates.append(self.started_at + timedelta(seconds=self.tuning.startup_grace_s))
 
@@ -483,9 +551,14 @@ class HeatingEngine:
         self._last_slot_started_at = sched.started_at
         self._expire_overrides(now, force_expire=slot_changed)
 
+        raw_write_actions: list[DeviceWriteAction] = []
+        non_write_actions: list[EngineAction] = []
+        away_changed = self._evaluate_presence_away(now, gateway_obs, non_write_actions)
+
         global_mode, global_target = self._resolve_global_target(sched.active_entry)
         comp_due = (
             force_compensation
+            or away_changed
             or self.last_compensation_at is None
             or (now - self.last_compensation_at).total_seconds()
             >= self.tuning.compensation_interval_s
@@ -493,8 +566,6 @@ class HeatingEngine:
         if comp_due:
             self.last_compensation_at = now
 
-        raw_write_actions: list[DeviceWriteAction] = []
-        non_write_actions: list[EngineAction] = []
         room_snapshots: dict[str, RoomSnapshot] = {}
         valid_room_temps: list[float] = []
         any_trv_available = False
@@ -731,6 +802,13 @@ class HeatingEngine:
             general_override_expires_at=(
                 self.general_override.expires_at if self.general_override else None
             ),
+            away_active=self.away_active,
+            away_manual=self.away_manual,
+            away_pending=self.away_pending_since is not None and not self.away_active,
+            away_overridden=self.away_overridden_while_empty,
+            away_mode=self.gateway.away_mode,
+            away_temperature=self.params.away_temperature,
+            presence_home=gateway_obs.presence_home,
             average_temperature=average_temp,
             requested_watts=requested_watts,
             ch_enabled=self.ch_enabled,
@@ -777,9 +855,118 @@ class HeatingEngine:
         for room_id in expired_rooms:
             self.room_overrides.pop(room_id, None)
 
+    def _deactivate_away(self, *, source: str, mark_overridden_if_empty: bool) -> None:
+        was_active = self.away_active
+        self.away_active = False
+        self.away_manual = False
+        self.away_pending_since = None
+        if mark_overridden_if_empty and self._last_presence_home is False:
+            self.away_overridden_while_empty = True
+        if was_active:
+            self._pending_away_event = (False, source)
+
+    def _emit_away_event(self, active: bool, source: str, actions: list[EngineAction]) -> None:
+        if not self.ha_control:
+            return
+        actions.append(
+            EmitEvent(
+                event_type=EVENT_AWAY_CHANGED,
+                data={
+                    "domain": DOMAIN,
+                    "active": active,
+                    "source": source,
+                    "away_mode": self.gateway.away_mode.value,
+                    "away_temperature": (
+                        self.params.away_temperature
+                        if self.gateway.away_mode == AwayMode.ECO
+                        else None
+                    ),
+                },
+            )
+        )
+
+    def _evaluate_presence_away(
+        self,
+        now: datetime,
+        gateway_obs: GatewayObservation,
+        actions: list[EngineAction],
+    ) -> bool:
+        """Update automatic presence-based Away state and emit away-changed events."""
+        changed = False
+        if self._pending_away_event is not None:
+            active_evt, source_evt = self._pending_away_event
+            self._pending_away_event = None
+            self._emit_away_event(active_evt, source_evt, actions)
+            changed = True
+
+        presence = gateway_obs.presence_home
+        if self.gateway.presence_entity_id is None or presence is None:
+            # No presence sensor configured or temporarily unavailable: never auto-trigger Away.
+            self.away_pending_since = None
+            return changed
+
+        prev_presence = self._last_presence_home
+        self._last_presence_home = presence
+
+        if presence:
+            self.away_pending_since = None
+            self.away_overridden_while_empty = False
+            # Arriving home (False -> True) cancels Away automatically; manual Away set
+            # while already home stays active until cleared by the user.
+            if self.away_active and (prev_presence is False or not self.away_manual):
+                self.away_active = False
+                self.away_manual = False
+                self._emit_away_event(False, "presence", actions)
+                changed = True
+            return changed
+
+        # House is empty (presence is False).
+        if self.away_active or self.away_overridden_while_empty:
+            self.away_pending_since = None
+            return changed
+
+        delay_s = max(0, self.gateway.away_delay_minutes * 60)
+        if delay_s == 0:
+            self.away_active = True
+            self.away_manual = False
+            self.away_pending_since = None
+            self.general_override = None
+            self.room_overrides.clear()
+            self._emit_away_event(True, "presence", actions)
+            return True
+
+        if self.away_pending_since is None:
+            self.away_pending_since = now
+            return changed
+
+        if (now - self.away_pending_since).total_seconds() >= delay_s:
+            self.away_active = True
+            self.away_manual = False
+            self.away_pending_since = None
+            self.general_override = None
+            self.room_overrides.clear()
+            self._emit_away_event(True, "presence", actions)
+            return True
+
+        return changed
+
     def _resolve_global_target(self, active_entry: Any) -> tuple[ScheduleMode, float | None]:
         if not self.heating_enabled:
             return ScheduleMode.OFF, None
+        if self.away_active:
+            if self.gateway.away_mode == AwayMode.OFF:
+                return ScheduleMode.OFF, None
+            return (
+                ScheduleMode.HEAT,
+                round(
+                    _clamp(
+                        self.params.away_temperature,
+                        self.tuning.target_min,
+                        self.tuning.target_max,
+                    ),
+                    1,
+                ),
+            )
         if self.general_override is not None:
             return self.general_override.mode, self.general_override.target_temp
         return active_entry.mode, active_entry.target_temp
@@ -790,6 +977,10 @@ class HeatingEngine:
         global_mode: ScheduleMode,
         global_target: float | None,
     ) -> tuple[ScheduleMode, float | None]:
+        if self.away_active:
+            if global_mode == ScheduleMode.OFF or global_target is None:
+                return ScheduleMode.OFF, None
+            return ScheduleMode.HEAT, global_target
         override = self.room_overrides.get(room_id)
         if override is not None:
             return override.mode, override.target_temp
@@ -925,6 +1116,8 @@ class HeatingEngine:
 
         if requested_watts <= 0:
             self._force_ch_off(gateway_obs, write_actions)
+            if self.away_active and global_mode == ScheduleMode.OFF:
+                return ChStatus.OFF, "Away mode is active (OFF)"
             if global_mode == ScheduleMode.OFF:
                 return ChStatus.OFF, "Active schedule/override is OFF"
             return ChStatus.IDLE, "No rooms are requesting heat"
@@ -1223,6 +1416,13 @@ class HeatingEngine:
             general_target=snapshot.general_target,
             general_override_active=snapshot.general_override_active,
             general_override_expires_at=snapshot.general_override_expires_at,
+            away_active=snapshot.away_active,
+            away_manual=snapshot.away_manual,
+            away_pending=snapshot.away_pending,
+            away_overridden=snapshot.away_overridden,
+            away_mode=snapshot.away_mode,
+            away_temperature=snapshot.away_temperature,
+            presence_home=snapshot.presence_home,
             average_temperature=snapshot.average_temperature,
             requested_watts=snapshot.requested_watts,
             ch_enabled=snapshot.ch_enabled,
