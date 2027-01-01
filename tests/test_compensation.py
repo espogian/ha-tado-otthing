@@ -294,3 +294,52 @@ def test_demand_aligned_trv_rounding_and_immediate_sync(live_engine: HeatingEngi
         isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 18.0
         for a in snap2.actions
     )
+
+
+def test_trv_heating_boost_opens_valve_on_demand_and_clears_when_idle(
+    live_engine: HeatingEngine,
+) -> None:
+    live_engine.tuning = TuningConfig(
+        demand_on_delta=0.1,
+        demand_off_delta=0.0,
+        trv_heating_boost=1.0,
+    )
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+
+    # Idle: no boost applied -> raw = 19.0 + (18.2 - 18.95) = 18.25 -> round_half = 18.0
+    obs_idle = {
+        rid: make_room_obs(t0, room_temp=19.5, trv_temp=19.5, trv_target=19.5)
+        for rid in live_engine.rooms
+    }
+    obs_idle["room_a"] = make_room_obs(t0, room_temp=18.95, trv_temp=18.2, trv_target=18.0)
+    snap0 = live_engine.evaluate(t0, make_gateway_obs(), obs_idle, force_compensation=True)
+    assert snap0.rooms["room_a"].heat_demand is False
+    assert snap0.rooms["room_a"].compensated_setpoint == 18.0
+
+    # Demand ON at 18.90: raw = 19.0 + (18.2 - 18.9) + 1.0 = 19.3 -> ceil_half = 19.5
+    t1 = t0 + timedelta(minutes=1)
+    obs_heat = {
+        **obs_idle,
+        "room_a": make_room_obs(t1, room_temp=18.90, trv_temp=18.2, trv_target=18.0),
+    }
+    snap1 = live_engine.evaluate(t1, make_gateway_obs(), obs_heat)
+    assert snap1.rooms["room_a"].heat_demand is True
+    assert snap1.rooms["room_a"].compensated_setpoint == 19.5
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 19.5
+        for a in snap1.actions
+    )
+
+    # Demand OFF at 19.00: boost removed immediately -> raw = 19.0 + (18.2 - 19.0) = 18.2 -> 18.0
+    t2 = t1 + timedelta(minutes=5)
+    obs_done = {
+        **obs_idle,
+        "room_a": make_room_obs(t2, room_temp=19.00, trv_temp=18.2, trv_target=19.5),
+    }
+    snap2 = live_engine.evaluate(t2, make_gateway_obs(), obs_done)
+    assert snap2.rooms["room_a"].heat_demand is False
+    assert snap2.rooms["room_a"].compensated_setpoint == 18.0
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 18.0
+        for a in snap2.actions
+    )

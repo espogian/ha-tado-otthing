@@ -51,12 +51,12 @@ Built-in presets:
 For each room in `heat` mode with an external sensor:
 
 ```text
-B_i = clamp(V_i - S_i, -2.0, +6.0)                          # V_i = TRV reading, S_i = external sensor
-C_i = clamp(ceil_0.5(T_i + B_i), 5.0, 30.0)   if demand ON  # Ensures valve opens above V_i
-C_i = clamp(round_0.5(T_i + B_i), 5.0, 30.0)  if demand OFF # Nearest 0.5°C step when idle
+B_i = clamp(V_i - S_i, -2.0, +6.0)                                    # V_i = TRV reading, S_i = external sensor
+C_i = clamp(ceil_0.5(T_i + B_i + trv_heating_boost), 5.0, 30.0)       # When demand ON (default boost = 0.0°C)
+C_i = clamp(round_0.5(T_i + B_i), 5.0, 30.0)                          # When demand OFF (nearest 0.5°C step)
 ```
 
-- Room heat demand is evaluated before rounding `C_i` so that when a room is actively demanding heat (even with a tight `demand_on_delta` such as `0.1°C`), `C_i` rounds up to the next `0.5°C` step (`ceil_0.5`) instead of rounding down to or below `V_i`.
+- Room heat demand is evaluated before rounding `C_i` so that when a room is actively demanding heat (even with a tight `demand_on_delta` such as `0.1°C`), `C_i` adds the optional configurable `trv_heating_boost` (default `0.0°C`, configurable in **Advanced tuning**) and rounds up to the next `0.5°C` step (`ceil_0.5`) so proportional TRVs open cleanly instead of throttling near `V_i`. When demand ends, the boost is immediately removed and `C_i` drops back to `round_0.5(T_i + B_i)`.
 - Writes are sent when `last_sent` is unset, mode changes, or `|C_i - last_sent| >= 0.5°C`. In live mode, periodic compensation ticks also reconcile against the observed TRV target temperature (`|C_i - trv_target| >= 0.5°C`) outside `write_echo_grace_s` and when no manual knob debounce is pending, automatically recovering from dropped Matter commands.
 - Compensation runs on target changes, `heat_demand` transitions (except the immediate follow-up cycle after a manual TRV knob rotation so the physical display never bounces), sensor fallback transitions, and periodically every `compensation_interval_s` (default `900 s`).
 - If an external sensor is unavailable or stale beyond `sensor_stale_timeout_s` (default `14400 s` / 4 h; set to `0` to disable staleness checks and rely solely on Home Assistant availability), the engine falls back to `B_i = 0.0` using the TRV temperature and emits a notification (distinguishing `unavailable` vs `stale` with elapsed age) and `tado_otthing_sensor_fallback` event (including `reason`). During `startup_grace_s` (default `60 s`), fallback notifications, demand latching, and `B_i = 0.0` TRV writes are deferred so slow-starting Zigbee/MQTT sensors do not falsely trigger `Heating` at boot; once the sensor reports (or the grace period expires), normal evaluation and TRV sync resume immediately. In Home Assistant, staleness checks use the freshest `last_reported` timestamp across the sensor and any available sibling `sensor`/`binary_sensor` entities on the same physical device (including source entities of helper/group sensors) so battery-powered multi-sensors remain healthy when temperature is steady.

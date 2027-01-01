@@ -65,6 +65,7 @@ from .const import (
     DEFAULT_STARTUP_GRACE_S,
     DEFAULT_TARGET_MAX,
     DEFAULT_TARGET_MIN,
+    DEFAULT_TRV_HEATING_BOOST,
     DEFAULT_TRV_MAX,
     DEFAULT_TRV_MIN,
     DEFAULT_W_OFF,
@@ -197,6 +198,7 @@ def build_tuning_config(config: dict[str, Any]) -> TuningConfig:
         trv_max=float(raw.get("trv_max", DEFAULT_TRV_MAX)),
         demand_on_delta=float(raw.get("demand_on_delta", DEFAULT_DEMAND_ON_DELTA)),
         demand_off_delta=float(raw.get("demand_off_delta", DEFAULT_DEMAND_OFF_DELTA)),
+        trv_heating_boost=max(0.0, float(raw.get("trv_heating_boost", DEFAULT_TRV_HEATING_BOOST))),
         ch_on_delay_s=int(raw.get("ch_on_delay_s", DEFAULT_CH_ON_DELAY_S)),
         ch_off_delay_s=int(raw.get("ch_off_delay_s", DEFAULT_CH_OFF_DELAY_S)),
         sensor_stale_timeout_s=int(

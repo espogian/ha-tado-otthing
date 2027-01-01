@@ -58,6 +58,7 @@ from .const import (
     DEFAULT_SENSOR_STALE_TIMEOUT_S,
     DEFAULT_TARGET_MAX,
     DEFAULT_TARGET_MIN,
+    DEFAULT_TRV_HEATING_BOOST,
     DOMAIN,
     PRESET_TWO_SLOT_DAILY,
     PRESET_WEEKDAY_WEEKEND,
@@ -790,6 +791,7 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                             **raw,
                             "demand_on_delta": demand_on_delta,
                             "demand_off_delta": demand_off_delta,
+                            "trv_heating_boost": round(float(user_input["trv_heating_boost"]), 2),
                             "compensation_interval_s": int(user_input["compensation_interval_s"]),
                             "knob_debounce_s": int(user_input["knob_debounce_s"]),
                             "ch_on_delay_s": int(user_input["ch_on_delay_s"]),
@@ -823,6 +825,18 @@ class TadoOTthingOptionsFlow(OptionsFlow):
                         min=-1.0,
                         max=1.5,
                         step=0.05,
+                        unit_of_measurement="°C",
+                        mode=NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Required(
+                    "trv_heating_boost",
+                    default=defaults.get("trv_heating_boost", DEFAULT_TRV_HEATING_BOOST),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0.0,
+                        max=3.0,
+                        step=0.5,
                         unit_of_measurement="°C",
                         mode=NumberSelectorMode.BOX,
                     )

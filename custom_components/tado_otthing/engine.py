@@ -701,9 +701,10 @@ class HeatingEngine:
                         ),
                         2,
                     )
+                boost = self.tuning.trv_heating_boost if demand else 0.0
                 rounder = _ceil_half if demand else _round_half
                 comp_setpoint = _clamp(
-                    rounder(eff_target + bias),
+                    rounder(eff_target + bias + boost),
                     self.tuning.trv_min,
                     self.tuning.trv_max,
                 )
