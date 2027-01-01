@@ -66,18 +66,25 @@ def test_ch_start_delay_hysteresis_and_stop_delay(live_engine: HeatingEngine) ->
     assert snap_mid.requested_watts == 1400.0
     assert snap_mid.ch_enabled is True
 
-    # Load drops to room_c (900 W <= W_off=1300) -> waits 120s then stops
+    # Load drops to room_c (900 W <= W_off=1300) -> enters STOPPING for 120s then stops
     t_low = t0 + timedelta(seconds=400)
     obs_low = {rid: make_room_obs(t_low, room_temp=19.5) for rid in live_engine.rooms}
     obs_low["room_c"] = make_room_obs(t_low, room_temp=18.0)
-    assert (
-        live_engine.evaluate(t_low, make_gateway_obs(ch_hvac_mode="auto"), obs_low).ch_enabled
-        is True
+    snap_low = live_engine.evaluate(t_low, make_gateway_obs(ch_hvac_mode="auto"), obs_low)
+    assert snap_low.ch_enabled is True
+    assert snap_low.ch_status == ChStatus.STOPPING
+
+    snap_low_119 = live_engine.evaluate(
+        t_low + timedelta(seconds=119), make_gateway_obs(ch_hvac_mode="auto"), obs_low
     )
+    assert snap_low_119.ch_enabled is True
+    assert snap_low_119.ch_status == ChStatus.STOPPING
+
     snap_stop = live_engine.evaluate(
         t_low + timedelta(seconds=120), make_gateway_obs(ch_hvac_mode="auto"), obs_low
     )
     assert snap_stop.ch_enabled is False
+    assert snap_stop.ch_status == ChStatus.WAITING
     assert SetChMode("climate.gateway_ch", "off") in snap_stop.actions
 
 

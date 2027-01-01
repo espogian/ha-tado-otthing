@@ -20,6 +20,7 @@ class ChStatus(StrEnum):
 
     HEATING = "heating"
     STARTING = "starting"
+    STOPPING = "stopping"
     WAITING = "waiting"
     IDLE = "idle"
     FAULT = "fault"
