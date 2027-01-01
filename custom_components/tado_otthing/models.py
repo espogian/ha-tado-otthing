@@ -136,6 +136,7 @@ class TuningConfig:
     demand_on_delta: float = 0.3
     demand_off_delta: float = 0.0
     trv_heating_boost: float = 0.0
+    trv_idle_setback: float = 0.0
     ch_on_delay_s: int = 120
     ch_off_delay_s: int = 120
     sensor_stale_timeout_s: int = 14400

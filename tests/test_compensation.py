@@ -343,3 +343,60 @@ def test_trv_heating_boost_opens_valve_on_demand_and_clears_when_idle(
         isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 18.0
         for a in snap2.actions
     )
+
+
+def test_trv_idle_setback_closes_valve_below_trv_temp_and_clears_on_demand(
+    live_engine: HeatingEngine,
+) -> None:
+    live_engine.tuning = TuningConfig(
+        demand_on_delta=0.1,
+        demand_off_delta=0.0,
+        trv_heating_boost=2.0,
+        trv_idle_setback=2.0,
+    )
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+
+    # Idle inside hysteresis band with warm TRV (room=18.92, target=19.0, trv=19.6 -> bias=+0.68):
+    # raw = 19.0 + 0.68 - 2.0 = 17.68 -> floor_half = 17.5 (2.1°C below trv_temp 19.6)
+    obs_idle = {
+        rid: make_room_obs(t0, room_temp=19.5, trv_temp=19.5, trv_target=19.5)
+        for rid in live_engine.rooms
+    }
+    obs_idle["room_a"] = make_room_obs(t0, room_temp=18.92, trv_temp=19.6, trv_target=19.0)
+    snap0 = live_engine.evaluate(t0, make_gateway_obs(), obs_idle, force_compensation=True)
+    assert snap0.rooms["room_a"].heat_demand is False
+    assert snap0.rooms["room_a"].compensated_setpoint == 17.5
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 17.5
+        for a in snap0.actions
+    )
+
+    # Demand ON at 18.88 (trv=18.0 -> bias=-0.88):
+    # raw = 19.0 - 0.88 + 2.0 = 20.12 -> ceil_half = 20.5, written immediately
+    t1 = t0 + timedelta(minutes=2)
+    obs_heat = {
+        **obs_idle,
+        "room_a": make_room_obs(t1, room_temp=18.88, trv_temp=18.0, trv_target=17.5),
+    }
+    snap1 = live_engine.evaluate(t1, make_gateway_obs(), obs_heat)
+    assert snap1.rooms["room_a"].heat_demand is True
+    assert snap1.rooms["room_a"].compensated_setpoint == 20.5
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 20.5
+        for a in snap1.actions
+    )
+
+    # Demand OFF at 19.00 (trv=19.4 -> bias=+0.4):
+    # raw = 19.0 + 0.4 - 2.0 = 17.4 -> floor_half = 17.0, written immediately
+    t2 = t1 + timedelta(minutes=5)
+    obs_done = {
+        **obs_idle,
+        "room_a": make_room_obs(t2, room_temp=19.00, trv_temp=19.4, trv_target=20.5),
+    }
+    snap2 = live_engine.evaluate(t2, make_gateway_obs(), obs_done)
+    assert snap2.rooms["room_a"].heat_demand is False
+    assert snap2.rooms["room_a"].compensated_setpoint == 17.0
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 17.0
+        for a in snap2.actions
+    )

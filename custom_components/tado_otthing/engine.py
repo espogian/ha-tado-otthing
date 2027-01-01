@@ -56,6 +56,10 @@ def _ceil_half(value: float) -> float:
     return math.ceil(value * 2.0 - _HALF_EPS) / 2.0
 
 
+def _floor_half(value: float) -> float:
+    return math.floor(value * 2.0 + _HALF_EPS) / 2.0
+
+
 def _ensure_aware(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         raise ValueError("datetime values must be timezone-aware")
@@ -701,10 +705,17 @@ class HeatingEngine:
                         ),
                         2,
                     )
-                boost = self.tuning.trv_heating_boost if demand else 0.0
-                rounder = _ceil_half if demand else _round_half
+                if demand:
+                    raw_comp = eff_target + bias + self.tuning.trv_heating_boost
+                    rounded_comp = _ceil_half(raw_comp)
+                elif self.tuning.trv_idle_setback > 0.0:
+                    raw_comp = eff_target + bias - self.tuning.trv_idle_setback
+                    rounded_comp = _floor_half(raw_comp)
+                else:
+                    raw_comp = eff_target + bias
+                    rounded_comp = _round_half(raw_comp)
                 comp_setpoint = _clamp(
-                    rounder(eff_target + bias + boost),
+                    rounded_comp,
                     self.tuning.trv_min,
                     self.tuning.trv_max,
                 )

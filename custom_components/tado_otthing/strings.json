@@ -152,6 +152,7 @@
           "demand_on_delta": "Room demand ON delta (°C below target)",
           "demand_off_delta": "Room demand OFF delta (°C below target)",
           "trv_heating_boost": "TRV heating boost (°C added while demanding heat)",
+          "trv_idle_setback": "TRV idle setback (°C subtracted while idle)",
           "compensation_interval_s": "Compensation interval (s)",
           "knob_debounce_s": "Knob debounce delay (s)",
           "ch_on_delay_s": "CH start delay (s)",
