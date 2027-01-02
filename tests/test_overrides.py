@@ -326,3 +326,61 @@ def test_simulation_mode_ignores_unsynced_trv_knob_changes(
     )
     assert changed is False
     assert "room_a" not in live_engine.room_overrides
+
+
+def test_central_off_turns_off_overridden_rooms_and_suspends_overrides(
+    live_engine: HeatingEngine,
+) -> None:
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=ROME)
+    obs_heat = {rid: make_room_obs(t0, room_temp=17.5, trv_temp=18.5) for rid in live_engine.rooms}
+
+    # Create a per-room override on room_a and start heating
+    live_engine.set_room_override("room_a", ScheduleMode.HEAT, 21.0, t0)
+    snap_on = live_engine.evaluate(t0, make_gateway_obs(), obs_heat, force_compensation=True)
+    assert snap_on.rooms["room_a"].effective_mode == ScheduleMode.HEAT
+    assert snap_on.rooms["room_a"].target_temp == 21.0
+    assert snap_on.requested_watts > 0
+
+    # Turn central heating OFF -> ALL TRVs including overridden room_a must turn OFF
+    t1 = t0 + timedelta(minutes=5)
+    snap_off = live_engine.set_heating_enabled(
+        False,
+        t1,
+        make_gateway_obs(ch_hvac_mode="auto"),
+        obs_heat,
+    )
+    assert snap_off.heating_enabled is False
+    assert snap_off.requested_watts == 0.0
+    assert snap_off.waiting_rooms == []
+    assert snap_off.ch_status == ChStatus.OFF
+    for room_id, room_snap in snap_off.rooms.items():
+        assert room_snap.effective_mode == ScheduleMode.OFF
+        assert room_snap.target_temp is None
+        assert room_snap.heat_demand is False
+        assert any(
+            isinstance(a, SetTrvState) and a.room_id == room_id and a.hvac_mode == "off"
+            for a in snap_off.actions
+        )
+
+    # Override is suspended (still present) and resumes when central heating turns back ON
+    assert "room_a" in live_engine.room_overrides
+    t2 = t1 + timedelta(minutes=15)
+    obs_off = {
+        rid: make_room_obs(t2, room_temp=17.5, trv_temp=17.5, trv_mode="off")
+        for rid in live_engine.rooms
+    }
+    snap_resume = live_engine.set_heating_enabled(True, t2, make_gateway_obs(), obs_off)
+    assert snap_resume.heating_enabled is True
+    assert snap_resume.rooms["room_a"].effective_mode == ScheduleMode.HEAT
+    assert snap_resume.rooms["room_a"].target_temp == 21.0
+    assert snap_resume.rooms["room_a"].override_active is True
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.hvac_mode == "heat"
+        for a in snap_resume.actions
+    )
+
+    # Suspended overrides still expire cleanly across a schedule transition while OFF
+    live_engine.set_heating_enabled(False, t2 + timedelta(minutes=1), make_gateway_obs(), obs_heat)
+    t_next_slot = datetime(2026, 12, 22, 19, 30, tzinfo=ROME)
+    live_engine.evaluate(t_next_slot, make_gateway_obs(), obs_off)
+    assert live_engine.room_overrides == {}

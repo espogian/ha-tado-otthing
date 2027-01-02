@@ -119,6 +119,9 @@ class HeatingEngine:
         self._pending_trv_write_until: dict[str, datetime | None] = {
             room_id: None for room_id in self.rooms
         }
+        self._last_trv_write_at: dict[str, datetime | None] = {
+            room_id: None for room_id in self.rooms
+        }
         self._last_room_target: dict[str, tuple[ScheduleMode, float | None] | None] = {
             room_id: None for room_id in self.rooms
         }
@@ -519,8 +522,25 @@ class HeatingEngine:
         self.set_room_override(room_id, ScheduleMode.HEAT, new_target, now)
         self.last_sent_trv[room_id] = obs.trv_target_temp
         self.trv_turned_off_by_ha[room_id] = False
+        self._last_trv_write_at[room_id] = now
         self._suppress_trv_write_once.add(room_id)
         return True
+
+    def refresh_trv_write_grace(self, room_id: str, now: datetime) -> None:
+        """Anchor post-write grace and cooldown timers once an async TRV write finishes."""
+        _ensure_aware(now)
+        if room_id not in self.rooms:
+            return
+        if self._pending_trv_heat_until.get(room_id) is not None:
+            self._pending_trv_heat_until[room_id] = now + timedelta(
+                seconds=self.tuning.write_echo_grace_s
+            )
+        if self._pending_trv_write_until.get(room_id) is not None:
+            self._pending_trv_write_until[room_id] = now + timedelta(
+                seconds=self.tuning.write_echo_grace_s
+            )
+        if self._last_trv_write_at.get(room_id) is not None:
+            self._last_trv_write_at[room_id] = now
 
     def next_deadline(self, now: datetime) -> datetime | None:
         """Return the earliest future timer deadline the coordinator should schedule."""
@@ -558,6 +578,7 @@ class HeatingEngine:
         force_compensation: bool = False,
         reenable_off_trv_rooms: set[str] | None = None,
         skip_reconcile_rooms: set[str] | None = None,
+        reconcile_rooms: set[str] | None = None,
     ) -> EngineSnapshot:
         """Run one full control cycle and return the resulting snapshot and actions."""
         _ensure_aware(now)
@@ -567,6 +588,7 @@ class HeatingEngine:
         self._has_pending_startup_alert = False
         reenable_set = reenable_off_trv_rooms or set()
         skip_reconcile = skip_reconcile_rooms or set()
+        reconcile_set = reconcile_rooms or set()
         sched = evaluate_schedule(self.params.schedule, now)
 
         # Expire overrides when their scheduled transition passes (or slot changes).
@@ -723,16 +745,40 @@ class HeatingEngine:
             suppress_write = room_id in self._suppress_trv_write_once
             self._suppress_trv_write_once.discard(room_id)
 
-            # Emit TRV sync writes only when due (or on demand / fallback transitions).
+            last_write_at = self._last_trv_write_at.get(room_id)
+            reactive_cooldown_ok = (
+                last_write_at is None
+                or (now - last_write_at).total_seconds() >= self.tuning.reactive_bias_cooldown_s
+            )
+            reactive_bias_due = (
+                demand
+                and eff_mode == ScheduleMode.HEAT
+                and comp_setpoint is not None
+                and prev_sent is not None
+                and self.tuning.reactive_bias_delta > 0.0
+                and not in_write_echo_grace
+                and room_id not in skip_reconcile
+                and reactive_cooldown_ok
+                and round(comp_setpoint - prev_sent, 4) >= round(self.tuning.reactive_bias_delta, 4)
+            )
+
+            # Emit TRV sync writes only when due (or on demand / fallback / reactive drift).
             if (
                 self.ha_control
                 and obs.trv_available
                 and (
                     force_compensation
                     or room_id in reenable_set
+                    or room_id in reconcile_set
                     or (
                         not suppress_write
-                        and (comp_due or target_changed or demand_changed or fallback_changed)
+                        and (
+                            comp_due
+                            or target_changed
+                            or demand_changed
+                            or fallback_changed
+                            or reactive_bias_due
+                        )
                     )
                 )
             ):
@@ -750,6 +796,7 @@ class HeatingEngine:
                         self.trv_turned_off_by_ha[room_id] = True
                         self._pending_trv_heat_until[room_id] = None
                         self._pending_trv_write_until[room_id] = None
+                        self._last_trv_write_at[room_id] = now
                 elif not trv_off_by_user and not defer_boot_fallback and comp_setpoint is not None:
                     needs_mode_on = effective_trv_mode == "off"
                     needs_temp_from_sent = (
@@ -758,11 +805,10 @@ class HeatingEngine:
                     )
                     needs_temp_from_actual = (
                         not self.simulation_mode
-                        and comp_due
-                        and not in_write_echo_grace
                         and room_id not in skip_reconcile
                         and obs.trv_target_temp is not None
                         and abs(comp_setpoint - obs.trv_target_temp) >= self.tuning.write_deadband
+                        and ((comp_due and not in_write_echo_grace) or room_id in reconcile_set)
                     )
                     if needs_mode_on or needs_temp_from_sent or needs_temp_from_actual:
                         raw_write_actions.append(
@@ -782,6 +828,7 @@ class HeatingEngine:
                         self._pending_trv_write_until[room_id] = now + timedelta(
                             seconds=self.tuning.write_echo_grace_s
                         )
+                        self._last_trv_write_at[room_id] = now
 
             if demand:
                 requested_watts += room_cfg.nominal_watts
@@ -903,6 +950,7 @@ class HeatingEngine:
             self._last_room_target[room_id] = None
             self._pending_trv_heat_until[room_id] = None
             self._pending_trv_write_until[room_id] = None
+            self._last_trv_write_at[room_id] = None
         self.last_sent_central_temp = None
         self.last_sent_central_mode = None
         self.last_compensation_at = None
@@ -1052,6 +1100,8 @@ class HeatingEngine:
         global_mode: ScheduleMode,
         global_target: float | None,
     ) -> tuple[ScheduleMode, float | None]:
+        if not self.heating_enabled:
+            return ScheduleMode.OFF, None
         if self.away_active:
             if global_mode == ScheduleMode.OFF or global_target is None:
                 return ScheduleMode.OFF, None

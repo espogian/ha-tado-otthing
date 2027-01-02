@@ -61,6 +61,8 @@ from .const import (
     DEFAULT_KNOB_DEBOUNCE_S,
     DEFAULT_KNOB_DELTA_THRESHOLD,
     DEFAULT_NAME,
+    DEFAULT_REACTIVE_BIAS_COOLDOWN_S,
+    DEFAULT_REACTIVE_BIAS_DELTA,
     DEFAULT_SENSOR_STALE_TIMEOUT_S,
     DEFAULT_STARTUP_GRACE_S,
     DEFAULT_TARGET_MAX,
@@ -72,6 +74,7 @@ from .const import (
     DEFAULT_W_OFF,
     DEFAULT_W_ON,
     DEFAULT_WAITING_ALERT_MINUTES,
+    DEFAULT_WAKE_ECHO_GRACE_S,
     DEFAULT_WRITE_DEADBAND,
     DEFAULT_WRITE_ECHO_GRACE_S,
     DOMAIN,
@@ -103,6 +106,8 @@ from .store import TadoOTthingStore
 
 _LOGGER = logging.getLogger(__name__)
 CLIMATE_WRITE_TIMEOUT_S = 15.0
+CLIMATE_WAKE_SETTLE_DELAY_S = 1.0
+WAKE_RECONCILE_DELAY_S = 2.0
 _HEARTBEAT_DOMAINS = frozenset({"sensor", "binary_sensor"})
 
 
@@ -189,8 +194,15 @@ def build_tuning_config(config: dict[str, Any]) -> TuningConfig:
         ),
         knob_debounce_s=int(raw.get("knob_debounce_s", DEFAULT_KNOB_DEBOUNCE_S)),
         write_echo_grace_s=int(raw.get("write_echo_grace_s", DEFAULT_WRITE_ECHO_GRACE_S)),
+        wake_echo_grace_s=int(raw.get("wake_echo_grace_s", DEFAULT_WAKE_ECHO_GRACE_S)),
         knob_delta_threshold=float(raw.get("knob_delta_threshold", DEFAULT_KNOB_DELTA_THRESHOLD)),
         write_deadband=float(raw.get("write_deadband", DEFAULT_WRITE_DEADBAND)),
+        reactive_bias_delta=max(
+            0.0, float(raw.get("reactive_bias_delta", DEFAULT_REACTIVE_BIAS_DELTA))
+        ),
+        reactive_bias_cooldown_s=max(
+            0, int(raw.get("reactive_bias_cooldown_s", DEFAULT_REACTIVE_BIAS_COOLDOWN_S))
+        ),
         bias_min=float(raw.get("bias_min", DEFAULT_BIAS_MIN)),
         bias_max=float(raw.get("bias_max", DEFAULT_BIAS_MAX)),
         target_min=float(raw.get("target_min", DEFAULT_TARGET_MIN)),
@@ -257,7 +269,18 @@ class TadoOTthingCoordinator:
         self._unsub_deadline: Callable[[], None] | None = None
         self._unsub_started: Callable[[], None] | None = None
         self._unsub_knob_timers: dict[str, Callable[[], None]] = {}
+        self._unsub_wake_reconcile_timers: dict[str, Callable[[], None]] = {}
         self._last_ha_write_at: dict[str, datetime] = {}
+        self._last_wake_at: dict[str, datetime] = {}
+        self._active_climate_writes: set[str] = set()
+        self._wake_reconciled_rooms: set[str] = set()
+
+        self._eval_lock = asyncio.Lock()
+        self._eval_pending: bool = False
+        self._eval_pending_force: bool = False
+        self._eval_pending_save: bool = False
+        self._eval_pending_reconcile: set[str] = set()
+        self._eval_drain_task: asyncio.Task[None] | None = None
 
     def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         """Subscribe an entity callback to snapshot updates."""
@@ -286,7 +309,7 @@ class TadoOTthingCoordinator:
             def _handle_ha_started(_event: Event) -> None:
                 self._unsub_started = None
                 self.engine.mark_started(dt_util.now())
-                self.hass.async_create_task(self.async_evaluate())
+                self._request_evaluate()
 
             self._unsub_started = self.hass.bus.async_listen_once(
                 EVENT_HOMEASSISTANT_STARTED,
@@ -327,6 +350,16 @@ class TadoOTthingCoordinator:
         for unsub in self._unsub_knob_timers.values():
             unsub()
         self._unsub_knob_timers.clear()
+        for unsub in self._unsub_wake_reconcile_timers.values():
+            unsub()
+        self._unsub_wake_reconcile_timers.clear()
+        if self._eval_drain_task is not None and not self._eval_drain_task.done():
+            self._eval_drain_task.cancel()
+        self._eval_drain_task = None
+        self._eval_pending = False
+        self._eval_pending_force = False
+        self._eval_pending_save = False
+        self._eval_pending_reconcile.clear()
 
     def _collect_tracked_entities(self) -> list[str]:
         entities: list[str] = [self.engine.gateway.ch_climate_entity_id]
@@ -545,7 +578,7 @@ class TadoOTthingCoordinator:
         now = dt_util.now()
 
         if entity_id == self.engine.gateway.presence_entity_id:
-            self.hass.async_create_task(self.async_evaluate(save=True))
+            self._request_evaluate(save=True)
             return
 
         # Check if this is a user-adjustable thermostat/TRV outside the echo grace window.
@@ -589,17 +622,57 @@ class TadoOTthingCoordinator:
                     and old_state.attributes.get("temperature")
                     != new_state.attributes.get("temperature")
                 )
-                if target_changed and not self._in_echo_grace(entity_id, now):
-                    self._schedule_knob_debounce(
-                        entity_id,
-                        self._make_trv_debounce_callback(room_id),
-                    )
-                self.hass.async_create_task(self.async_evaluate())
+                if target_changed:
+                    if not self._in_echo_grace(entity_id, now):
+                        self._schedule_knob_debounce(
+                            entity_id,
+                            self._make_trv_debounce_callback(room_id),
+                        )
+                    elif (
+                        self._in_wake_grace(entity_id, now)
+                        and entity_id not in self._active_climate_writes
+                        and new_state is not None
+                        and new_state.state == "heat"
+                    ):
+                        observed_temp = _parse_float(new_state.attributes.get("temperature"))
+                        expected_temp = self.engine.last_sent_trv.get(room_id)
+                        if observed_temp is not None and expected_temp is not None:
+                            if (
+                                abs(observed_temp - expected_temp)
+                                < self.engine.tuning.write_deadband
+                            ):
+                                if room_id in self._unsub_wake_reconcile_timers:
+                                    self._unsub_wake_reconcile_timers.pop(room_id)()
+                            elif room_id not in self._wake_reconciled_rooms:
+                                _LOGGER.info(
+                                    "TRV %s (%s) reported %.1f°C during post-wake grace "
+                                    "(expected %.1f°C); scheduling reconciliation",
+                                    room_cfg.name,
+                                    entity_id,
+                                    observed_temp,
+                                    expected_temp,
+                                )
+                                self._schedule_wake_reconcile(room_id)
+                self._request_evaluate()
                 return
 
-        self.hass.async_create_task(self.async_evaluate())
+        self._request_evaluate()
+
+    def _in_wake_grace(self, entity_id: str, now: datetime) -> bool:
+        last_wake = self._last_wake_at.get(entity_id)
+        if last_wake is None:
+            return False
+        wake_grace = max(
+            self.engine.tuning.write_echo_grace_s,
+            self.engine.tuning.wake_echo_grace_s,
+        )
+        return (now - last_wake).total_seconds() < wake_grace
 
     def _in_echo_grace(self, entity_id: str, now: datetime) -> bool:
+        if entity_id in self._active_climate_writes:
+            return True
+        if self._in_wake_grace(entity_id, now):
+            return True
         last_write = self._last_ha_write_at.get(entity_id)
         if last_write is None:
             return False
@@ -618,15 +691,40 @@ class TadoOTthingCoordinator:
             callback_fn,
         )
 
+    def _schedule_wake_reconcile(self, room_id: str) -> None:
+        if room_id in self._unsub_wake_reconcile_timers:
+            self._unsub_wake_reconcile_timers.pop(room_id)()
+
+        @callback
+        def _trigger(_now: datetime) -> None:
+            self._unsub_wake_reconcile_timers.pop(room_id, None)
+            self._wake_reconciled_rooms.add(room_id)
+            self._request_evaluate(reconcile_rooms={room_id})
+
+        self._unsub_wake_reconcile_timers[room_id] = async_call_later(
+            self.hass,
+            WAKE_RECONCILE_DELAY_S,
+            _trigger,
+        )
+
     @callback
     def _on_central_debounce(self, _now: datetime) -> None:
         entity_id = self.engine.gateway.central_thermostat_entity_id
         if entity_id:
             self._unsub_knob_timers.pop(entity_id, None)
-        now = dt_util.now()
-        gateway_obs, _ = self._read_observations()
-        if self.engine.handle_central_thermostat_change(gateway_obs, now):
-            self.hass.async_create_task(self.async_evaluate(save=True, force_compensation=True))
+        self.hass.async_create_task(self._async_handle_central_debounce())
+
+    async def _async_handle_central_debounce(self) -> None:
+        async with self._eval_lock:
+            now = dt_util.now()
+            gateway_obs, _ = self._read_observations()
+            if self.engine.handle_central_thermostat_change(gateway_obs, now):
+                _LOGGER.info(
+                    "Detected manual central thermostat change (mode=%s, temp=%s)",
+                    gateway_obs.central_hvac_mode,
+                    gateway_obs.central_target_temp,
+                )
+                await self._async_evaluate_unlocked(save=True, force_compensation=True)
 
     def _make_trv_debounce_callback(self, room_id: str) -> Callable[[datetime], None]:
         @callback
@@ -640,19 +738,37 @@ class TadoOTthingCoordinator:
         room_cfg = self.engine.rooms.get(room_id)
         if room_cfg:
             self._unsub_knob_timers.pop(room_cfg.trv_entity_id, None)
-        now = dt_util.now()
-        _, room_obs = self._read_observations()
-        if self.engine.handle_trv_knob_change(room_id, room_obs[room_id], now):
-            self.hass.async_create_task(self.async_evaluate(save=True))
+        self.hass.async_create_task(self._async_handle_trv_debounce(room_id))
+
+    async def _async_handle_trv_debounce(self, room_id: str) -> None:
+        async with self._eval_lock:
+            room_cfg = self.engine.rooms.get(room_id)
+            if room_cfg is None:
+                return
+            now = dt_util.now()
+            prev_sent = self.engine.last_sent_trv.get(room_id)
+            _, room_obs = self._read_observations()
+            obs = room_obs[room_id]
+            if self.engine.handle_trv_knob_change(room_id, obs, now):
+                override = self.engine.room_overrides.get(room_id)
+                _LOGGER.info(
+                    "Detected manual TRV knob change in %s (%s): %s°C -> %s°C (new target=%s°C)",
+                    room_cfg.name,
+                    room_cfg.trv_entity_id,
+                    prev_sent,
+                    obs.trv_target_temp,
+                    override.target_temp if override else None,
+                )
+                await self._async_evaluate_unlocked(save=True)
 
     @callback
     def _handle_periodic_tick(self, _now: datetime) -> None:
-        self.hass.async_create_task(self.async_evaluate(force_compensation=True))
+        self._request_evaluate(force_compensation=True)
 
     @callback
     def _handle_deadline_tick(self, _now: datetime) -> None:
         self._unsub_deadline = None
-        self.hass.async_create_task(self.async_evaluate(save=True))
+        self._request_evaluate(save=True)
 
     def _schedule_next_deadline(self, now: datetime) -> None:
         if self._unsub_deadline is not None:
@@ -664,14 +780,67 @@ class TadoOTthingCoordinator:
         delay = max(1.0, (deadline - now).total_seconds())
         self._unsub_deadline = async_call_later(self.hass, delay, self._handle_deadline_tick)
 
+    @callback
+    def _request_evaluate(
+        self,
+        *,
+        force_compensation: bool = False,
+        save: bool = False,
+        reconcile_rooms: set[str] | None = None,
+    ) -> None:
+        """Coalesce background evaluation triggers and drain them serially."""
+        self._eval_pending = True
+        self._eval_pending_force |= force_compensation
+        self._eval_pending_save |= save
+        if reconcile_rooms:
+            self._eval_pending_reconcile.update(reconcile_rooms)
+        if self._eval_drain_task is None or self._eval_drain_task.done():
+            self._eval_drain_task = self.hass.async_create_task(self._async_drain_evaluations())
+
+    async def _async_drain_evaluations(self) -> None:
+        """Drain coalesced background evaluation requests one at a time."""
+        while self._eval_pending:
+            async with self._eval_lock:
+                if not self._eval_pending:
+                    break
+                force = self._eval_pending_force
+                save = self._eval_pending_save
+                reconcile = set(self._eval_pending_reconcile)
+                self._eval_pending = False
+                self._eval_pending_force = False
+                self._eval_pending_save = False
+                self._eval_pending_reconcile.clear()
+                await self._async_evaluate_unlocked(
+                    force_compensation=force,
+                    save=save,
+                    reconcile_rooms=reconcile or None,
+                )
+
     async def async_evaluate(
         self,
         *,
         force_compensation: bool = False,
         reenable_off_trv_rooms: set[str] | None = None,
+        reconcile_rooms: set[str] | None = None,
         save: bool = False,
     ) -> EngineSnapshot:
-        """Run one engine evaluation cycle, execute allowed actions, and update entities."""
+        """Run one serialized engine evaluation cycle, execute allowed actions, and update."""
+        async with self._eval_lock:
+            return await self._async_evaluate_unlocked(
+                force_compensation=force_compensation,
+                reenable_off_trv_rooms=reenable_off_trv_rooms,
+                reconcile_rooms=reconcile_rooms,
+                save=save,
+            )
+
+    async def _async_evaluate_unlocked(
+        self,
+        *,
+        force_compensation: bool = False,
+        reenable_off_trv_rooms: set[str] | None = None,
+        reconcile_rooms: set[str] | None = None,
+        save: bool = False,
+    ) -> EngineSnapshot:
         now = dt_util.now()
         gateway_obs, room_obs = self._read_observations()
         skip_reconcile_rooms = {
@@ -686,6 +855,7 @@ class TadoOTthingCoordinator:
             force_compensation=force_compensation,
             reenable_off_trv_rooms=reenable_off_trv_rooms,
             skip_reconcile_rooms=skip_reconcile_rooms,
+            reconcile_rooms=reconcile_rooms,
         )
         await self._apply_snapshot(snapshot, now, save=save)
         return snapshot
@@ -699,7 +869,7 @@ class TadoOTthingCoordinator:
     ) -> None:
         self.last_snapshot = snapshot
         await self._async_execute_actions(snapshot.actions, snapshot.simulated_actions, now)
-        self._schedule_next_deadline(now)
+        self._schedule_next_deadline(dt_util.now())
         if save:
             await self._async_save_store()
         self._notify_listeners()
@@ -709,12 +879,24 @@ class TadoOTthingCoordinator:
         entity_id: str,
         hvac_mode: str,
         temperature: float | None,
+        *,
+        room_id: str | None = None,
     ) -> None:
-        """Apply climate mode and temperature sequentially to avoid Matter/Thread races."""
+        """Apply climate mode and temperature sequentially per device to avoid Matter races."""
         current_state = self.hass.states.get(entity_id)
         already_in_mode = current_state is not None and current_state.state == hvac_mode
+        waking_to_heat = (not already_in_mode) and hvac_mode == "heat"
 
-        self._last_ha_write_at[entity_id] = dt_util.now()
+        if waking_to_heat and room_id is not None:
+            self._wake_reconciled_rooms.discard(room_id)
+            if room_id in self._unsub_wake_reconcile_timers:
+                self._unsub_wake_reconcile_timers.pop(room_id)()
+
+        started_at = dt_util.now()
+        self._active_climate_writes.add(entity_id)
+        self._last_ha_write_at[entity_id] = started_at
+        if waking_to_heat:
+            self._last_wake_at[entity_id] = started_at
         try:
             async with asyncio.timeout(CLIMATE_WRITE_TIMEOUT_S):
                 if not already_in_mode:
@@ -724,6 +906,8 @@ class TadoOTthingCoordinator:
                         {"entity_id": entity_id, "hvac_mode": hvac_mode},
                         blocking=True,
                     )
+                if waking_to_heat and temperature is not None:
+                    await asyncio.sleep(CLIMATE_WAKE_SETTLE_DELAY_S)
                 if hvac_mode != "off" and temperature is not None:
                     await self.hass.services.async_call(
                         "climate",
@@ -740,7 +924,13 @@ class TadoOTthingCoordinator:
                 err,
             )
         finally:
-            self._last_ha_write_at[entity_id] = dt_util.now()
+            finished_at = dt_util.now()
+            self._active_climate_writes.discard(entity_id)
+            self._last_ha_write_at[entity_id] = finished_at
+            if waking_to_heat:
+                self._last_wake_at[entity_id] = finished_at
+            if room_id is not None:
+                self.engine.refresh_trv_write_grace(room_id, finished_at)
 
     async def _async_execute_actions(
         self,
@@ -753,14 +943,33 @@ class TadoOTthingCoordinator:
             self.last_simulated_actions.appendleft(summary)
             _LOGGER.info("%s", summary)
 
+        climate_batch: list[SetTrvState | SetCentralThermostatState] = []
+
+        async def _flush_climate_batch() -> None:
+            if not climate_batch:
+                return
+            batch = list(climate_batch)
+            climate_batch.clear()
+            await asyncio.gather(
+                *(
+                    self._async_apply_climate_state(
+                        item.entity_id,
+                        item.hvac_mode,
+                        item.temperature,
+                        room_id=item.room_id if isinstance(item, SetTrvState) else None,
+                    )
+                    for item in batch
+                )
+            )
+
         for action in actions:
             if isinstance(action, (SetTrvState, SetCentralThermostatState)):
-                await self._async_apply_climate_state(
-                    action.entity_id,
-                    action.hvac_mode,
-                    action.temperature,
-                )
-            elif isinstance(action, SetChMode):
+                climate_batch.append(action)
+                continue
+
+            await _flush_climate_batch()
+
+            if isinstance(action, SetChMode):
                 await self.hass.services.async_call(
                     "climate",
                     "set_hvac_mode",
@@ -796,26 +1005,31 @@ class TadoOTthingCoordinator:
             elif isinstance(action, EmitEvent):
                 self.hass.bus.async_fire(action.event_type, action.data)
 
+        await _flush_climate_batch()
+
     # Public control methods invoked by entities and services.
 
     async def async_set_ha_control(self, enabled: bool) -> None:
         """Toggle HA control with safe bypass transitions."""
-        now = dt_util.now()
-        gateway_obs, room_obs = self._read_observations()
-        snapshot = self.engine.set_ha_control(enabled, now, gateway_obs, room_obs)
-        await self._apply_snapshot(snapshot, now, save=True)
+        async with self._eval_lock:
+            now = dt_util.now()
+            gateway_obs, room_obs = self._read_observations()
+            snapshot = self.engine.set_ha_control(enabled, now, gateway_obs, room_obs)
+            await self._apply_snapshot(snapshot, now, save=True)
 
     async def async_set_simulation_mode(self, enabled: bool) -> None:
         """Toggle simulation/dry-run mode."""
-        self.engine.set_simulation_mode(enabled)
-        await self.async_evaluate(force_compensation=not enabled, save=True)
+        async with self._eval_lock:
+            self.engine.set_simulation_mode(enabled)
+            await self._async_evaluate_unlocked(force_compensation=not enabled, save=True)
 
     async def async_set_heating_enabled(self, enabled: bool) -> None:
         """Turn the central logical heating entity on or off (without touching bypass)."""
-        now = dt_util.now()
-        gateway_obs, room_obs = self._read_observations()
-        snapshot = self.engine.set_heating_enabled(enabled, now, gateway_obs, room_obs)
-        await self._apply_snapshot(snapshot, now, save=True)
+        async with self._eval_lock:
+            now = dt_util.now()
+            gateway_obs, room_obs = self._read_observations()
+            snapshot = self.engine.set_heating_enabled(enabled, now, gateway_obs, room_obs)
+            await self._apply_snapshot(snapshot, now, save=True)
 
     async def async_set_general_override(
         self,
@@ -823,15 +1037,16 @@ class TadoOTthingCoordinator:
         target_temp: float | None,
     ) -> None:
         """Set a general override until the next schedule transition."""
-        now = dt_util.now()
-        self.engine.set_general_override(mode, target_temp, now)
-        await self.async_evaluate(
-            force_compensation=True,
-            reenable_off_trv_rooms=set(self.engine.rooms.keys())
-            if mode == ScheduleMode.HEAT
-            else None,
-            save=True,
-        )
+        async with self._eval_lock:
+            now = dt_util.now()
+            self.engine.set_general_override(mode, target_temp, now)
+            await self._async_evaluate_unlocked(
+                force_compensation=True,
+                reenable_off_trv_rooms=set(self.engine.rooms.keys())
+                if mode == ScheduleMode.HEAT
+                else None,
+                save=True,
+            )
 
     async def async_set_room_override(
         self,
@@ -840,82 +1055,94 @@ class TadoOTthingCoordinator:
         target_temp: float | None,
     ) -> None:
         """Set a temporary per-room override until the next schedule transition."""
-        now = dt_util.now()
-        self.engine.set_room_override(room_id, mode, target_temp, now)
-        await self.async_evaluate(
-            force_compensation=True,
-            reenable_off_trv_rooms={room_id} if mode == ScheduleMode.HEAT else None,
-            save=True,
-        )
+        async with self._eval_lock:
+            now = dt_util.now()
+            self.engine.set_room_override(room_id, mode, target_temp, now)
+            await self._async_evaluate_unlocked(
+                force_compensation=True,
+                reenable_off_trv_rooms={room_id} if mode == ScheduleMode.HEAT else None,
+                save=True,
+            )
 
     async def async_resume_schedule(self) -> None:
         """Clear all overrides and immediately realign with the active schedule."""
-        now = dt_util.now()
-        reenable = self.engine.resume_schedule(now)
-        await self.async_evaluate(
-            force_compensation=True,
-            reenable_off_trv_rooms=reenable,
-            save=True,
-        )
+        async with self._eval_lock:
+            now = dt_util.now()
+            reenable = self.engine.resume_schedule(now)
+            await self._async_evaluate_unlocked(
+                force_compensation=True,
+                reenable_off_trv_rooms=reenable,
+                save=True,
+            )
 
     async def async_resume_room(self, room_id: str) -> None:
         """Clear a single room's override and realign it with the global target."""
-        now = dt_util.now()
-        reenable = self.engine.resume_room(room_id, now)
-        await self.async_evaluate(
-            force_compensation=True,
-            reenable_off_trv_rooms=reenable,
-            save=True,
-        )
+        async with self._eval_lock:
+            now = dt_util.now()
+            reenable = self.engine.resume_room(room_id, now)
+            await self._async_evaluate_unlocked(
+                force_compensation=True,
+                reenable_off_trv_rooms=reenable,
+                save=True,
+            )
 
     async def async_set_w_on(self, watts: float) -> None:
         """Update the start watt threshold."""
-        if watts <= self.engine.params.w_off:
-            raise ValueError("Start threshold must be greater than stop threshold")
-        self.engine.params.w_on = watts
-        await self.async_evaluate(save=True)
+        async with self._eval_lock:
+            if watts <= self.engine.params.w_off:
+                raise ValueError("Start threshold must be greater than stop threshold")
+            self.engine.params.w_on = watts
+            await self._async_evaluate_unlocked(save=True)
 
     async def async_set_w_off(self, watts: float) -> None:
         """Update the stop watt threshold."""
-        if watts >= self.engine.params.w_on:
-            raise ValueError("Stop threshold must be lower than start threshold")
-        self.engine.params.w_off = watts
-        await self.async_evaluate(save=True)
+        async with self._eval_lock:
+            if watts >= self.engine.params.w_on:
+                raise ValueError("Stop threshold must be lower than start threshold")
+            self.engine.params.w_off = watts
+            await self._async_evaluate_unlocked(save=True)
 
     async def async_set_waiting_alert_minutes(self, minutes: int) -> None:
         """Update the waiting-room alert delay in minutes."""
-        self.engine.params.waiting_alert_minutes = minutes
-        await self.async_evaluate(save=True)
+        async with self._eval_lock:
+            self.engine.params.waiting_alert_minutes = minutes
+            await self._async_evaluate_unlocked(save=True)
 
     async def async_set_away_mode(self, active: bool) -> None:
         """Manually enable or disable Away mode."""
-        now = dt_util.now()
-        reenable = self.engine.set_away_mode(active, now)
-        await self.async_evaluate(
-            force_compensation=True,
-            reenable_off_trv_rooms=reenable or None,
-            save=True,
-        )
+        async with self._eval_lock:
+            now = dt_util.now()
+            reenable = self.engine.set_away_mode(active, now)
+            await self._async_evaluate_unlocked(
+                force_compensation=True,
+                reenable_off_trv_rooms=reenable or None,
+                save=True,
+            )
 
     async def async_set_away_temperature(self, temperature: float) -> None:
         """Update the eco temperature used while Away mode is active."""
-        self.engine.params.away_temperature = max(
-            self.engine.tuning.target_min,
-            min(self.engine.tuning.target_max, float(temperature)),
-        )
-        await self.async_evaluate(force_compensation=self.engine.away_active, save=True)
+        async with self._eval_lock:
+            self.engine.params.away_temperature = max(
+                self.engine.tuning.target_min,
+                min(self.engine.tuning.target_max, float(temperature)),
+            )
+            await self._async_evaluate_unlocked(
+                force_compensation=self.engine.away_active, save=True
+            )
 
     async def async_set_room_offset(self, room_id: str, offset: float) -> None:
         """Update a room's static comfort offset."""
-        self.engine.params.room_offsets[room_id] = offset
-        await self.async_evaluate(force_compensation=True, save=True)
+        async with self._eval_lock:
+            self.engine.params.room_offsets[room_id] = offset
+            await self._async_evaluate_unlocked(force_compensation=True, save=True)
 
     async def async_set_schedule(self, entries: list[ScheduleEntry]) -> None:
         """Replace and persist the active global weekly schedule."""
-        validate_schedule(
-            entries,
-            target_min=self.engine.tuning.target_min,
-            target_max=self.engine.tuning.target_max,
-        )
-        self.engine.params.schedule = list(entries)
-        await self.async_evaluate(force_compensation=True, save=True)
+        async with self._eval_lock:
+            validate_schedule(
+                entries,
+                target_min=self.engine.tuning.target_min,
+                target_max=self.engine.tuning.target_max,
+            )
+            self.engine.params.schedule = list(entries)
+            await self._async_evaluate_unlocked(force_compensation=True, save=True)

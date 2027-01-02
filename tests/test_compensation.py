@@ -400,3 +400,88 @@ def test_trv_idle_setback_closes_valve_below_trv_temp_and_clears_on_demand(
         isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 17.0
         for a in snap2.actions
     )
+
+
+def test_reactive_bias_drift_updates_trv_early_during_cold_warmup(
+    live_engine: HeatingEngine,
+) -> None:
+    live_engine.tuning = TuningConfig(
+        trv_heating_boost=2.0,
+        reactive_bias_delta=1.0,
+        reactive_bias_cooldown_s=180,
+    )
+    t0 = datetime(2026, 12, 22, 6, 0, tzinfo=ROME)
+
+    # Cold start: room=17.6, trv=17.1 (bias=-0.5), target=19.0, boost=2.0 -> C=20.5
+    obs = {rid: make_room_obs(t0, room_temp=19.5, trv_temp=19.5) for rid in live_engine.rooms}
+    obs["room_a"] = make_room_obs(t0, room_temp=17.6, trv_temp=17.1, trv_target=19.0)
+    snap0 = live_engine.evaluate(t0, make_gateway_obs(), obs, force_compensation=True)
+    assert snap0.rooms["room_a"].heat_demand is True
+    assert snap0.rooms["room_a"].compensated_setpoint == 20.5
+
+    # +2 min (inside 3-min cooldown): bias jumps +1.5 (C=22.0) -> cooldown suppresses write
+    t1 = t0 + timedelta(minutes=2)
+    obs_hot = {
+        **obs,
+        "room_a": make_room_obs(t1, room_temp=17.6, trv_temp=18.6, trv_target=20.5),
+    }
+    snap1 = live_engine.evaluate(t1, make_gateway_obs(), obs_hot)
+    assert snap1.rooms["room_a"].compensated_setpoint == 22.0
+    assert not any(isinstance(a, SetTrvState) and a.room_id == "room_a" for a in snap1.actions)
+
+    # +4 min (past 3-min cooldown, well before 15-min periodic tick): small +0.5 drift -> no write
+    t2 = t0 + timedelta(minutes=4)
+    obs_small = {
+        **obs,
+        "room_a": make_room_obs(t2, room_temp=17.6, trv_temp=17.6, trv_target=20.5),
+    }
+    snap2 = live_engine.evaluate(t2, make_gateway_obs(), obs_small)
+    assert snap2.rooms["room_a"].compensated_setpoint == 21.0
+    assert not any(isinstance(a, SetTrvState) and a.room_id == "room_a" for a in snap2.actions)
+
+    # +5 min: radiator heats up -> bias=+0.9 (C=22.0, +1.5 above 20.5) -> reactive write emitted!
+    t3 = t0 + timedelta(minutes=5)
+    obs_warm = {
+        **obs,
+        "room_a": make_room_obs(t3, room_temp=17.6, trv_temp=18.5, trv_target=20.5),
+    }
+    snap3 = live_engine.evaluate(t3, make_gateway_obs(), obs_warm)
+    assert snap3.rooms["room_a"].compensated_setpoint == 22.0
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 22.0
+        for a in snap3.actions
+    )
+
+
+def test_explicit_reconcile_rooms_rewrites_reverted_trv_immediately(
+    live_engine: HeatingEngine,
+) -> None:
+    t0 = datetime(2026, 12, 22, 6, 0, tzinfo=ROME)
+    obs = {rid: make_room_obs(t0, room_temp=18.0, trv_temp=19.0) for rid in live_engine.rooms}
+
+    # Initial wake-up writes 20.0 to room_a
+    snap0 = live_engine.evaluate(t0, make_gateway_obs(), obs, force_compensation=True)
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 20.0
+        for a in snap0.actions
+    )
+
+    # Refresh grace after async write finishes at +2s
+    live_engine.refresh_trv_write_grace("room_a", t0 + timedelta(seconds=2))
+
+    # At +20s (well before next 15-min tick), TRV snapped back to 18.0 -> reconcile_rooms fixes it
+    t1 = t0 + timedelta(seconds=20)
+    obs_reverted = {
+        **obs,
+        "room_a": make_room_obs(t1, room_temp=18.0, trv_temp=19.0, trv_target=18.0),
+    }
+    snap_reconcile = live_engine.evaluate(
+        t1,
+        make_gateway_obs(),
+        obs_reverted,
+        reconcile_rooms={"room_a"},
+    )
+    assert any(
+        isinstance(a, SetTrvState) and a.room_id == "room_a" and a.temperature == 20.0
+        for a in snap_reconcile.actions
+    )

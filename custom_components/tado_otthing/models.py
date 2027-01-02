@@ -125,8 +125,11 @@ class TuningConfig:
     compensation_interval_s: int = 900
     knob_debounce_s: int = 4
     write_echo_grace_s: int = 10
+    wake_echo_grace_s: int = 45
     knob_delta_threshold: float = 0.4
     write_deadband: float = 0.5
+    reactive_bias_delta: float = 1.0
+    reactive_bias_cooldown_s: int = 180
     bias_min: float = -2.0
     bias_max: float = 6.0
     target_min: float = 5.0
